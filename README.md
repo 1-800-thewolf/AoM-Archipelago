@@ -162,3 +162,15 @@ Link to the [Archipelago Discord](https://discord.gg/archipelago) if you're not 
 Developed by **1.800.thewolf**
 
 Thanks to the Archipelago and Age of Mythology Modding community for tooling, documentation, and support.
+Thanks also to the Archipelago community for helping with beta testing and bug-reporting.
+
+
+### AI Discolosure
+> Big chunk of this mod built with help from Claude. Helped with:
+>
+> - XS trigger scripts
+> - Apworld code
+> - Bug hunts and fixes
+> - DLC pantheons
+>
+> Not copy-paste. Every feature designed by me first, implemented iteratively, then played and re-tested until it worked right. Some bugs took days and multiple rewrites to actually fix, and several were reported by the credited community above. AI wrote some code, I own the design, review, and final call on what ships. Bugs still mine to fix.
