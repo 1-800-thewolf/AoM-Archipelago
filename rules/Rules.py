@@ -106,6 +106,7 @@ from ..locations.Locations import (
     SHOP_TIER_CONFIGS,
     TIER_ITEM_IDS,
     PROGRESSIVE_INFO_IDS,
+    SHOP_SLOT_ORDER,
     location_id_to_name,
 )
 from ..locations.Scenarios import aomScenarioData
@@ -1824,8 +1825,30 @@ def set_shop_rules(world) -> None:
                 ItemClassification.filler, ItemClassification.useful, ItemClassification.trap
             )
 
-    # Shop E item rules are no longer set here — the 48 card locations are
-    # fully force-placed via `place_shop_e_items` so AP's fill never sees them.
+    # Shop E item rules are not set here — the card locations are fully
+    # force-placed via `place_shop_e_items`, so AP's fill never sees them.
+    #
+    # They DO get an access rule, though.  Shop E is the gem sink: it only
+    # opens once the player can buy out every purchasable slot in shops A-D,
+    # which costs `len(SHOP_SLOT_ORDER)` gems.  Gems come 1-per-scenario-
+    # victory (see `generate_early`'s gem budget and `place_gems`), so the
+    # win count is an exact proxy for the gem count.  Without this rule the
+    # cards read as sphere-0 free checks to spoilers and trackers even though
+    # in-game they are the last thing a player can reach.
+    #
+    # `count_completed_scenarios` ignores the Final section, so this is the
+    # conservative count (it doesn't credit FOTT_31's gem).  Shop E only
+    # exists when the gem budget exceeds the A-D cost, which guarantees at
+    # least this many non-Final victories are available.
+    shop_e_ids = getattr(world, "shop_e_active_ids", None) or set()
+    if shop_e_ids:
+        ad_cost = len(SHOP_SLOT_ORDER)
+        for loc_id in shop_e_ids:
+            name = location_id_to_name.get(loc_id)
+            if not name:
+                continue
+            loc = multiworld.get_location(name, player)
+            set_rule(loc, lambda state, r=ad_cost: count_completed_scenarios(state, player) >= r)
 
 def place_shop_e_items(world) -> None:
     """Force-place the 48 Shop E card items onto their locations.

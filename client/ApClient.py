@@ -807,17 +807,24 @@ class AoMCommandProcessor(ClientCommandProcessor):
         for scenario in aomScenarioData:
             scenario_stats[scenario] = {"checked": 0, "total": 0, "beaten": False}
 
+        # Count against the slot's actual generated pool, not the full static
+        # catalog — locations that were never generated for this slot
+        # (relicsanity off, optional objectives off, etc.) must not show as
+        # missing checks.  Mirrors the GUI's scenario_check_counts logic.
+        pool_loc_ids = set(ctx.missing_locations) | set(ctx.checked_locations)
         for loc in aomLocationData:
             if loc.type == aomLocationType.COMPLETION:
                 continue
-            stats = scenario_stats[loc.scenario]
             if loc.type == aomLocationType.VICTORY:
                 if loc.id in sent:
-                    stats["beaten"] = True
-            else:
-                stats["total"] += 1
-                if loc.id in sent:
-                    stats["checked"] += 1
+                    scenario_stats[loc.scenario]["beaten"] = True
+                continue
+            if pool_loc_ids and loc.id not in pool_loc_ids:
+                continue
+            stats = scenario_stats[loc.scenario]
+            stats["total"] += 1
+            if loc.id in sent:
+                stats["checked"] += 1
 
         # Section unlock status
         has_greek    = aomItemData.GREEK_SCENARIOS.id    in received
@@ -861,8 +868,11 @@ class AoMCommandProcessor(ClientCommandProcessor):
             self.output(block_line("New Atlantis Scenarios", has_na))
         if 6 not in disabled_ids:
             self.output(block_line("Golden Gift Scenarios",  has_gg))
-        if 7 not in disabled_ids:
-            self.output(block_line("Pillars of the Gods Scenarios", has_potg))
+        # HOTFIX: Pillars of the Gods is not wired up yet — never show it,
+        # even for seeds whose slot_data predates the hard-disable.  Restore
+        # the disabled_ids gate when the campaign ships:
+        # if 7 not in disabled_ids:
+        #     self.output(block_line("Pillars of the Gods Scenarios", has_potg))
 
         # Sort scenarios into categories.
         # Beaten = victory sent. In Progress = any checked AND any missing (including beaten with missing).
@@ -1195,15 +1205,16 @@ class AoMCommandProcessor(ClientCommandProcessor):
 
 
 
-    def _cmd_new_game(self) -> None:
+    def _cmd_purge_current_seed_data(self) -> None:
         """Start a fresh playthrough of the current seed+slot. Generates a new
         session UUID so received items, sent checks, shop purchases, and trap
-        queue from the previous playthrough are not loaded. The previous
+        queue from the previous playthrough are not loaded, then re-syncs your
+        items (including starting unlocks) from the server. The previous
         session's files remain on disk under the same generation folder; use
         /purge_aom_cache to delete them. Must be connected."""
         ctx = self.ctx.game_ctx
         if not ctx.ap_seed or not ctx.ap_slot:
-            self.output("Not connected — connect first, then run /new_game.")
+            self.output("Not connected — connect first, then run /purge_current_seed_data.")
             return
         from .GameClient import start_new_session, write_aom_state
         old = ctx.session_id
@@ -1214,7 +1225,7 @@ class AoMCommandProcessor(ClientCommandProcessor):
         try:
             write_aom_state(ctx)
         except Exception as ex:
-            logger.warning(f"Failed to rewrite aom_state.xs after /new_game: {ex}")
+            logger.warning(f"Failed to rewrite aom_state.xs after /purge_current_seed_data: {ex}")
         try:
             log_file = ctx.ai_output_file
             log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1222,14 +1233,21 @@ class AoMCommandProcessor(ClientCommandProcessor):
         except Exception as ex:
             logger.warning(f"Failed to clear AI output log: {ex}")
         ctx.log_start_offset = 0
-        self.output(f"New game started. Session {new[:8]}… (was {old[:8] if old else 'none'}…).")
-        self.output("Reconnect or rejoin the AP server if items are not refreshed in-game.")
+        self.output(f"Fresh playthrough started. Session {new[:8]}… (was {old[:8] if old else 'none'}…).")
+        self.output("Cleared local progress for this seed: sent checks, shop purchases, and trap queue.")
+        # The session wipe also cleared received items — including the
+        # precollected starting-campaign unlock and starter Key Ring, which
+        # the server only pushes in the full ReceivedItems packet at connect
+        # time.  Request a full re-sync so they come back without reconnecting.
+        self.output("Re-syncing your items from the server — starting unlocks will reappear in a few seconds.")
+        Utils.async_start(self.ctx.send_msgs([{"cmd": "Sync"}]))
+        self.output("If scenarios still show as locked after that, disconnect and reconnect.")
 
     def _cmd_purge_aom_cache(self) -> None:
         """Delete all cached session state (sent checks, shop state, trap state,
         and session pointers). The ap_randomizer_cache folder itself is kept but
-        everything inside it is removed. Use /new_game instead if you only want
-        to start a fresh playthrough of the current seed."""
+        everything inside it is removed. Use /purge_current_seed_data instead if
+        you only want to start a fresh playthrough of the current seed."""
         import shutil
         from pathlib import Path
         from .GameClient import CACHE_DIR_NAME
@@ -1369,7 +1387,9 @@ class AoMCommandProcessor(ClientCommandProcessor):
         fott_ids = [n for n in range(1, 33)    if n in assignments and _fott_camp(n) not in disabled_ids]
         na_ids   = [n for n in range(501, 513) if n in assignments and 5 not in disabled_ids]
         gg_ids   = [n for n in range(601, 605) if n in assignments and 6 not in disabled_ids]
-        potg_ids   = [n for n in range(701, 710) if n in assignments and 7 not in disabled_ids]
+        # HOTFIX: Pillars of the Gods is not wired up yet — never list it,
+        # even for seeds whose slot_data predates the hard-disable.
+        potg_ids: list[int] = []
 
         def print_group(ids, header):
             if not ids:
@@ -1691,10 +1711,39 @@ class AoMContext(CommonContext):
         # save_sent_checks removed from import — only called from inside GameClient itself.
         # Resolve which replay-session of this generation we belong to. Must
         # happen before any load_* call: cache_folder depends on session_id.
+        try:
+            from .. import aomWorld
+            logger.info(f"AoMR apworld version: {aomWorld.apworld_version}")
+        except Exception:
+            logger.info("AoMR apworld version: unknown (pre-1.4.0 build)")
+
         load_or_create_session_id(self.game_ctx)
         load_sent_checks(self.game_ctx)
         load_shop_state(self.game_ctx)
         load_trap_state(self.game_ctx)
+
+        # Drain AP_CHECK lines already flushed to the AI output log BEFORE the
+        # truncation later in this handler destroys them.  The game flushes the
+        # Player-12 echo buffer while the client may be down or reconnecting
+        # (auto-reconnect also re-runs this handler), so checks fired mid-mission
+        # — relics especially — can be sitting in the log unread.  Only ids
+        # that belong to this slot's generated pool and aren't already tracked
+        # are recovered, so stale lines from a different seed can never replay.
+        try:
+            # Restrict to missing_locations: ids the server already knows are
+            # checked need no resend, and adding them to sent_checks would
+            # contaminate the persisted local cache with server-known ids.
+            missing_locs = set(args.get("missing_locations", []))
+            drained = self._drain_ai_log_checks(missing_locs)
+            if drained:
+                from .GameClient import save_sent_checks
+                self.game_ctx.sent_checks |= drained
+                save_sent_checks(self.game_ctx)
+                logger.info(
+                    f"Recovered {len(drained)} unsent check(s) from the AI output log: {sorted(drained)}"
+                )
+        except Exception as ex:
+            logger.warning(f"Failed to drain AI output log before truncation: {ex}")
 
         # If we have locally-tracked checks that the server doesn't know about,
         # the send_msgs call failed previously (transient disconnect, client
@@ -1748,6 +1797,14 @@ class AoMContext(CommonContext):
         self.game_ctx.wins_to_open_shop     = int(slot_data.get("wins_to_open_shop", 4))
         self._excluded_civs: frozenset[str] = frozenset(slot_data.get("excluded_civs", []))
         self._disabled_campaign_ids: set[int] = set(slot_data.get("disabled_campaigns", []))
+        # New slot context — drop the GUI's build-once tab skeletons so the
+        # Scenarios/Relics/Civs/Gem Shop tabs rebuild from THIS slot's data
+        # instead of whatever slot this process connected to first.
+        if getattr(self, "ui", None) and hasattr(self.ui, "reset_slot_views"):
+            try:
+                self.ui.reset_slot_views()
+            except Exception as ex:
+                logger.warning(f"Failed to reset GUI slot views: {ex}")
         self.game_ctx.shop_obelisk_assignments = slot_data.get("shop_obelisk_assignments", {})
         self.game_ctx.shop_item_details     = {int(k): v for k, v in slot_data.get("shop_item_details", {}).items()}
         self.game_ctx.shop_hint_config      = slot_data.get("shop_hint_config", {})
@@ -1825,6 +1882,37 @@ class AoMContext(CommonContext):
         # session output.
         self.game_ctx.log_start_offset = 0
         self._start_game_loop()
+
+    def _drain_ai_log_checks(self, valid_pool: set) -> set:
+        """Parse the current AI output log for AP_CHECK ids that belong to
+        `valid_pool` (this slot's still-missing locations) and aren't already
+        tracked locally.  Read-only; the caller decides what to do with the
+        result.  Uses the same UTF-16-LE decode as read_new_checks.  No
+        "APAI startup." session gate here — dedupe against sent_checks and
+        the valid-pool filter make leniency safe, and the startup line may
+        have been in a previously truncated prefix."""
+        import re
+        if not valid_pool:
+            return set()
+        log_file = self.game_ctx.ai_output_file
+        if not log_file.exists():
+            return set()
+        try:
+            file_bytes = log_file.read_bytes()
+        except OSError:
+            return set()
+        if not file_bytes:
+            return set()
+        if len(file_bytes) % 2 != 0:
+            file_bytes = file_bytes[:-1]
+        content = file_bytes.decode("utf-16-le", errors="ignore")
+        found = {int(m) for m in re.findall(r"AP_CHECK:(\d+)", content)}
+        return {
+            loc_id for loc_id in found
+            if loc_id in valid_pool
+            and loc_id not in self.game_ctx.sent_checks
+            and loc_id not in self.game_ctx.server_known_checks
+        }
 
     def _handle_received_items(self, args: dict) -> None:
         index: int = args.get("index", 0)
@@ -2054,6 +2142,18 @@ class AoMContext(CommonContext):
                     if progress:
                         logger.info(f"[AoMR] {progress}")
                     _update_atlantis_ui(self)
+
+        # Only send locations that exist in this slot's generated pool.  The
+        # in-game triggers emit AP_CHECK unconditionally (relic and optional-
+        # objective bands included), so the pool filter lives here: ids for
+        # features this slot didn't generate are dropped instead of being
+        # sent to the server as unknown locations.
+        pool = set(self.missing_locations) | set(self.checked_locations)
+        if pool:
+            dropped = [lid for lid in locations_to_send if lid not in pool]
+            if dropped:
+                logger.debug(f"Dropping {len(dropped)} check id(s) not in this slot's pool: {sorted(dropped)}")
+            locations_to_send = [lid for lid in locations_to_send if lid in pool]
 
         if not locations_to_send:
             return

@@ -531,6 +531,29 @@ class AoMManager(GameManager):
         self._campaign_grids: dict   = {}
         self._scenario_tile_widgets: dict = {}
 
+    def reset_slot_views(self) -> None:
+        """Invalidate every build-once view cache so the next update rebuilds
+        from the current slot's data.  Called by the Connected handler: the
+        tab skeletons (Scenarios, Relics, Civs, Gem Shop) are otherwise frozen
+        for the process lifetime, so connecting to a different slot/seed in
+        the same session would keep showing the previous slot's campaigns
+        (e.g. a missing New Atlantis tab).  Only flags/dicts are touched here;
+        the actual widget clearing happens inside each view's scheduled
+        first-build branch, which calls clear_tabs() itself."""
+        self._scenario_tile_widgets = None
+        if hasattr(self, "_relics_built"):
+            self._relics_built = False
+            self._relic_campaign_subtabs  = {}
+            self._relic_campaign_loc_ids  = {}
+            self._relic_campaign_loc_scen = {}
+            self._relic_tab_shine         = {}
+        if hasattr(self, "_civ_section_widgets"):
+            self._civ_section_widgets = {}
+            self._civ_subtab_index    = {}
+        if hasattr(self, "_gem_shop_built"):
+            self._gem_shop_built = False
+            self._gem_shop_sig   = None
+
     def update_scenarios_view(
         self,
         max_keys_on_keyrings: int,
@@ -602,7 +625,8 @@ class AoMManager(GameManager):
                     by_campaign.setdefault(s.campaign, []).append(s)
 
                 for campaign, scenarios in by_campaign.items():
-                    if campaign.id in disabled_campaign_ids:
+                    # Pillars of the Gods (7) is not wired up yet — always hide.
+                    if campaign.id in disabled_campaign_ids or campaign.id == 7:
                         continue
                     _short = campaign.campaign_name.replace("Fall of the Trident", "FotT")
                     base_rgb = _CAMPAIGN_TILE_COLORS.get(campaign.name, (0.5, 0.5, 0.5))
@@ -859,7 +883,7 @@ class AoMManager(GameManager):
             camp_totals: dict = {}   # camp.name -> [found_checks, total_checks, beaten, scen_count, display_name]
             for s in _SD2:
                 cn = s.campaign.name
-                if s.campaign.id in disabled_campaign_ids:
+                if s.campaign.id in disabled_campaign_ids or s.campaign.id == 7:
                     continue
                 if cn not in camp_totals:
                     camp_totals[cn] = [0, 0, 0, 0, s.campaign.campaign_name]
@@ -1946,7 +1970,8 @@ class AoMManager(GameManager):
                     by_campaign.setdefault(campaign, []).append((scenario, relic_locs))
 
                 for campaign, scenario_groups in by_campaign.items():
-                    if campaign.id in disabled_campaign_ids:
+                    # Pillars of the Gods (7) is not wired up yet — always hide.
+                    if campaign.id in disabled_campaign_ids or campaign.id == 7:
                         continue
                     camp_hex = self._RELIC_CAMPAIGN_HEX.get(campaign.name, "AAAAAA")
                     _short = campaign.campaign_name.replace("Fall of the Trident", "FotT")

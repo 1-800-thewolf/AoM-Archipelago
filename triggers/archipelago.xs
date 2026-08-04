@@ -3289,13 +3289,13 @@ runImmediately
         trProtounitAddTrain("VillagerAtlanteanHero", 1, "GreatTemple",      2, 3);
     }
 
-    // NA 4 (Atlantis Betrayed): enable timeshifting of every building the
+    // NA 4 (Odin's Tower): enable timeshifting of every building the
     // player can construct, regardless of the randomly assigned civilization.
     // Building list is the union of each builder's <train> entries in
-    // Memory Files\proto.xml (Greek/Egyptian/Atlantean villagers + Norse
-    // Berserk, since Norse villagers don't build).  CostRatio 0.0 for normal
-    // buildings; 1.0 for castle-type strongholds (which transform into each
-    // other at scenario start by civ) and for towers.
+    // Memory Files\proto.xml (Greek/Egyptian/Atlantean/Chinese/Japanese/Aztec
+    // villagers + Norse Berserk, since Norse villagers don't build).
+    // CostRatio 0.0 for normal buildings; 1.0 for castle-type strongholds
+    // (which transform into each other at scenario start by civ) and for towers.
     if (gAPScenarioId == 504)
     {
         // ---- Shared / common ----
@@ -3342,6 +3342,24 @@ runImmediately
         trPlayerTimeshiftAddEntry(1, "DwarvenArmory", 0.0, 1.0);
         trPlayerTimeshiftAddEntry(1, "HillFort", 1.0, 1.0);
         trPlayerTimeshiftAddEntry(1, "AsgardianHillFort", 1.0, 1.0);
+        // ---- Aztec ----
+        trPlayerTimeshiftAddEntry(1, "Calpulli", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "WarHut", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "NoblesHut", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "GreatTemple", 0.0, 1.0);
+        // ---- Chinese ----
+        trPlayerTimeshiftAddEntry(1, "Silo", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "MachineWorkshop", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "MilitaryCamp", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "ImperialAcademy", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "Baolei", 1.0, 1.0);
+        // ---- Japanese ----
+        trPlayerTimeshiftAddEntry(1, "Watermill", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "MiningCampJapanese", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "Guardhouse", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "Dojo", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "StableJapanese", 0.0, 1.0);
+        trPlayerTimeshiftAddEntry(1, "Castle", 1.0, 1.0);
         // ---- Towers ----
         trPlayerTimeshiftAddEntry(1, "SentryTower", 1.0, 1.0);
         trPlayerEnableTimeshift(1, true);
@@ -3410,6 +3428,10 @@ runImmediately
     }
     APRelicCounterInit();
     APInitSentChecks();
+    // Echo the client-stamped build fingerprint into the AI log so support
+    // can verify the game loaded THIS archipelago.xs (see APVersionSignal
+    // in the generated ap_ai_runtime.xs).
+    trExecuteOnAI(12, "APVersionSignal");
     trMusicPlayCurrent();
     xsDisableSelf();
 }
@@ -3424,7 +3446,8 @@ rule APApplyDLCCivSwap
 highFrequency
 inactive
 {
-    if (xsGetTime() - gAPDLCSwapTime < 1) { return; }
+    // xsGetTime() is milliseconds — wait the full documented ~1 second.
+    if (xsGetTime() - gAPDLCSwapTime < 1000) { return; }
 
     if (gAPMajorGod == cAPMajorDemeter)
     {
@@ -3564,9 +3587,11 @@ runImmediately
     xsDisableSelf();
 }
 
-// APProcessQueuedCheck â€" drains the queued-check QVs (set by APCheckLocation)
-// and emits "AP_CHECK:<id>" via aiEcho for the AP client to pick up via the
-// log tail.  Always-on watcher rule.
+// APProcessQueuedCheck â€" drains the queued-check QVs (set by scenario
+// triggers) and emits "AP_CHECK:<id>" by invoking the generated AI bridge
+// function, so scenario triggers only need to set the QVs (older 2-line
+// relic snippets without their own trExecuteOnAI still send).  Always-on
+// watcher rule.
 rule APProcessQueuedCheck
 highFrequency
 active
@@ -3577,9 +3602,20 @@ runImmediately
     if (nonce > gAPLastProcessedCheckNonce)
     {
         int id = trQuestVarGet("APQueuedCheckID");
+        trExecuteOnAI(12, "APQueuedSeen");
         APShowQueuedCheckMessage(id);
         APCountRelicCheck(id);
         gAPLastProcessedCheckNonce = nonce;
+
+        // Emit unconditionally — the AP client filters ids against the
+        // slot's generated pool before sending, so disabled-feature bands
+        // (relicsanity off, optional objectives off) are dropped client-side.
+        // No gating on gAPHasRelicCounter here: that flag depends on the
+        // aom_state.xs the game cached at launch and only affects the
+        // toast/counter cosmetics.  Duplicate emits for already-checked ids
+        // are harmless (client dedupes) and the bridge function exists for
+        // every non-completion location.
+        trExecuteOnAI(12, "APCheck_" + id);
     }
 }
 
@@ -3911,6 +3947,85 @@ void APDisableAllAtlanteanAgeTechs()
     if (trTechStatusActive(1, cTechMythicAgeHelios) == false) { trTechSetStatus(1, cTechMythicAgeHelios, 0); }
     if (trTechStatusActive(1, cTechMythicAgeAtlas) == false) { trTechSetStatus(1, cTechMythicAgeAtlas, 0); }
     if (trTechStatusActive(1, cTechMythicAgeHekate) == false) { trTechSetStatus(1, cTechMythicAgeHekate, 0); }
+}
+
+// Guarded DLC-civ variants (skip already-researched techs, so floor tiers
+// survive).  kbTechGetID lookups because DLC tech constants may not exist
+// in non-DLC builds.
+void APDisableAllChineseAgeTechs()
+{
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeChinese")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeChinese"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeXuannu")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeXuannu"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeChiyou")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeChiyou"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeHoutu")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeHoutu"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeChinese")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeChinese"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeGoumang")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeGoumang"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeNuba")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeNuba"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeRushou")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeRushou"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeChinese")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeChinese"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeGonggong")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeGonggong"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeHuangdi")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeHuangdi"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeZhurong")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeZhurong"), 0); }
+}
+
+void APDisableAllJapaneseAgeTechs()
+{
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeJapanese")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeJapanese"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeAmeNoUzume")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeAmeNoUzume"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeMinakatatomi")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeMinakatatomi"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeInariOkami")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeInariOkami"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeJapanese")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeJapanese"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeHachiman")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeHachiman"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeRaijin")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeRaijin"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeFujin")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeFujin"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeJapanese")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeJapanese"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeTakemikazuchi")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeTakemikazuchi"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeWatatsumi")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeWatatsumi"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeOkuninushi")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeOkuninushi"), 0); }
+}
+
+void APDisableAllAztecAgeTechs()
+{
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeAztec")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeAztec"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeHuehuecoyotl")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeHuehuecoyotl"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgePatecatl")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgePatecatl"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("ClassicalAgeMalinalxochitl")) == false) { trTechSetStatus(1, kbTechGetID("ClassicalAgeMalinalxochitl"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeAztec")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeAztec"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeItzpapalotl")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeItzpapalotl"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeCoatlicue")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeCoatlicue"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("HeroicAgeCoyolxauhqui")) == false) { trTechSetStatus(1, kbTechGetID("HeroicAgeCoyolxauhqui"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeAztec")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeAztec"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeMictlantecutli")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeMictlantecutli"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeTlaloc")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeTlaloc"), 0); }
+    if (trTechStatusActive(1, kbTechGetID("MythicAgeXolotl")) == false) { trTechSetStatus(1, kbTechGetID("MythicAgeXolotl"), 0); }
+}
+
+// APDisableNonAssignedCivAgeTechs â€" re-zeroes every civ's age techs EXCEPT
+// the assigned god's family, using the guarded variants so researched floor
+// tiers survive.  Called every tick by APEnforceAgeLocks: some scenarios
+// (e.g. NA 2 after the temples are repaired) re-grant their native civ's
+// age techs mid-mission, which would otherwise resurface the wrong civ's
+// minor-god choices on the age-up panel.
+void APDisableNonAssignedCivAgeTechs()
+{
+    if (gAPRandomMajorGods == false) { return; }
+    if (gAPMajorGod <= 0) { return; }
+
+    bool isGreek     = (gAPMajorGod == cAPMajorZeus || gAPMajorGod == cAPMajorPoseidon || gAPMajorGod == cAPMajorHades || gAPMajorGod == cAPMajorDemeter);
+    bool isEgyptian  = (gAPMajorGod == cAPMajorIsis || gAPMajorGod == cAPMajorRa || gAPMajorGod == cAPMajorSet);
+    bool isNorse     = (gAPMajorGod == cAPMajorOdin || gAPMajorGod == cAPMajorThor || gAPMajorGod == cAPMajorLoki || gAPMajorGod == cAPMajorFreyr);
+    bool isAtlantean = (gAPMajorGod == cAPMajorKronos || gAPMajorGod == cAPMajorOranos || gAPMajorGod == cAPMajorGaia);
+    bool isChinese   = (gAPMajorGod == cAPMajorFuxi || gAPMajorGod == cAPMajorNuwa || gAPMajorGod == cAPMajorShennong);
+    bool isJapanese  = (gAPMajorGod == cAPMajorAmaterasu || gAPMajorGod == cAPMajorSusanoo || gAPMajorGod == cAPMajorTsukuyomi);
+    bool isAztec     = (gAPMajorGod == cAPMajorHuitzilopochtli || gAPMajorGod == cAPMajorQuetzalcoatl || gAPMajorGod == cAPMajorTezcatlipoca);
+
+    if (isGreek == false)     { APDisableAllGreekAgeTechs(); }
+    if (isEgyptian == false)  { APDisableAllEgyptianAgeTechs(); }
+    if (isNorse == false)     { APDisableAllNorseAgeTechs(); }
+    if (isAtlantean == false) { APDisableAllAtlanteanAgeTechs(); }
+    if (isChinese == false)   { APDisableAllChineseAgeTechs(); }
+    if (isJapanese == false)  { APDisableAllJapaneseAgeTechs(); }
+    if (isAztec == false)     { APDisableAllAztecAgeTechs(); }
 }
 
 void APApplyAtlanteanMinorGods(int majorGod = 0, int ageCount = 0, int startingFloor = 0)
@@ -5684,6 +5799,12 @@ inactive
         trTechSetStatus(1, kbTechGetID("MythicAgeTlaloc"),           0);
         trTechSetStatus(1, kbTechGetID("MythicAgeXolotl"),           0);
     }
+
+    // Some scenarios re-grant their native civ's age techs mid-mission
+    // (e.g. NA 2 when the temples are repaired), resurfacing the wrong
+    // civ's minor-god choices.  Re-zero every non-assigned civ each tick;
+    // the guarded helpers skip researched techs so floor tiers survive.
+    APDisableNonAssignedCivAgeTechs();
 }
 
 // -----------------------------------------------------------------------

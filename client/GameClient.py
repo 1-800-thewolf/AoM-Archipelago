@@ -555,6 +555,22 @@ def generate_ap_ai_xs(ctx: AoMGameContext, mods_local_dir: Path) -> None:
     lines.append("")
     lines.append(f'void APTrapFiredSignal() {{ aiEcho("AP_TRAP_FIRED:"); }}')
 
+    # Diagnostic breadcrumb for the queued-check pipeline (relicsanity).
+    # APProcessQueuedCheck calls this whenever it drains a queued check, so
+    # player AI logs show whether the queue path ran (its absence next to an
+    # AP_CHECK also reveals a stale cached archipelago.xs).  The client
+    # parser ignores unknown AP_ lines.
+    lines.append('void APQueuedSeen() { aiEcho("AP_QUEUED_SEEN:"); }')
+
+    # Build fingerprint: archipelago.xs calls APVersionSignal() once at
+    # scenario activation.  The echoed stamp (regenerated at every connect)
+    # proves in the AI log exactly which trigger-script build the running
+    # game loaded — its absence means the game is executing a stale cached
+    # archipelago.xs and needs a full quit-to-desktop relaunch.
+    import datetime as _dt
+    _stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    lines.append(f'void APVersionSignal() {{ aiEcho("AP_XS_BUILD:{_stamp}"); }}')
+
     lines.append("")
     content = "\n".join(lines)
 

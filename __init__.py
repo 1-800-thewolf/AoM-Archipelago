@@ -605,6 +605,10 @@ class aomWorld(World):
     options: AomOptions
     topology_present = True
 
+    # Bump on every release.  The client logs this at connect so support can
+    # verify which apworld build produced a log without asking the player.
+    apworld_version = "1.4.0"
+
     item_names = set(item.item_name for item in Items.aomItemData)
     location_names = set(location.global_name() for location in Locations.aomLocationData)
 
@@ -663,8 +667,14 @@ class aomWorld(World):
         `Rules.place_gems()` and must not appear at non-victory slots."""
         # Exclude Gem: gems are locked to Victory locations by place_gems() and
         # should never appear as padding filler at objective/relic locations.
-        non_gem = [item.item_name for item in Items.filler_items
-                   if not isinstance(item.type, Items.Gem)]
+        # Prefer the pool snapshotted by create_items — it is already filtered
+        # by campaign/civ/hero-ability exclusions, so framework filler requests
+        # can't mint items for civs this slot never activated.  Fall back to
+        # the global table only if called before create_items ran.
+        non_gem = getattr(self, "_filler_name_pool", None)
+        if not non_gem:
+            non_gem = [item.item_name for item in Items.filler_items
+                       if not isinstance(item.type, Items.Gem)]
         # gems_as_filler (opt-in) lets Gems pad framework-level filler requests
         # (start_inventory_from_pool swaps, item_links, other slots pulling
         # filler) — only meaningful when the Gem Shop is on so the Gem has value.
@@ -2280,6 +2290,15 @@ class aomWorld(World):
             for type_, names in filler_groups.items()
             for name in names
             if not issubclass(type_, Items.StartingArmy)
+        ]
+        # Snapshot the filtered filler names for get_filler_item_name() so
+        # framework-level filler requests (item_links, start_inventory_from_pool,
+        # multiworld padding) can't mint items for excluded civs/campaigns.
+        self._filler_name_pool = [
+            name
+            for type_, names in filler_groups.items()
+            for name in names
+            if not issubclass(type_, (Items.Gem, Items.StartingArmy))
         ]
 
         # Cap "Joins the Campaign" items at exactly 1 copy in the pool.
