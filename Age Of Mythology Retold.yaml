@@ -194,6 +194,12 @@ Age Of Mythology Retold:
     'false': 0
     'true': 50
 
+  disable_demeter_freyr:
+    # Remove Demeter and Freyr from the random major god pool.
+    # Only applies when Random Major Gods is enabled.
+    'false': 50
+    'true': 0
+
   ##################
   # Starting Setup #
   ##################

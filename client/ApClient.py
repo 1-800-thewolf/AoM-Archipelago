@@ -243,9 +243,58 @@ _AOMR_STEAM_APPID = "1934680"
 # Tail shared by every base path: <prefix>/Games/Age of Mythology Retold.
 _AOMR_GAMES_SUBPATH = ("Games", "Age of Mythology Retold")
 
+# Game executable name — used to detect a running instance before auto-launch.
+# Under Proton on Linux the Windows exe name is still what shows up in the
+# process table, so the same name works for pgrep.
+_AOMR_EXE_NAME = "AoMRT_s.exe"
+
 
 def _is_windows() -> bool:
     return os.name == "nt" or sys.platform.startswith("win")
+
+
+def _is_aomr_running() -> bool:
+    """True if an AoMRT_s.exe process is already alive on this machine.
+
+    Best-effort: any failure to query the process table returns False so the
+    worst case is asking Steam to launch a game that is already running —
+    Steam itself refuses to start a second copy."""
+    import subprocess
+    try:
+        if _is_windows():
+            out = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {_AOMR_EXE_NAME}", "/NH"],
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return _AOMR_EXE_NAME.lower() in (out.stdout or "").lower()
+        out = subprocess.run(
+            ["pgrep", "-f", _AOMR_EXE_NAME],
+            capture_output=True, text=True, timeout=10,
+        )
+        return out.returncode == 0
+    except Exception:
+        return False
+
+
+def _launch_aomr_via_steam() -> bool:
+    """Ask Steam to launch AoM: Retold via the steam://rungameid URI.
+
+    Returns True if the launch request was handed off to the OS."""
+    uri = f"steam://rungameid/{_AOMR_STEAM_APPID}"
+    try:
+        if _is_windows():
+            os.startfile(uri)  # type: ignore[attr-defined]
+        else:
+            import subprocess
+            subprocess.Popen(
+                ["xdg-open", uri],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        return True
+    except Exception as ex:
+        logger.warning(f"Could not auto-launch AoM: Retold via Steam: {ex}")
+        return False
 
 
 def _aomr_example_path() -> str:
@@ -596,7 +645,11 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
         # Per-scenario gate item id — Scenario Key when mk==1, Key Ring when mk>=2.
         if mk == 1:
             scenario_to_gate_id = scenario_to_key_id
-            gate_display_names  = {kid: f"key {kid}" for kid in scenario_to_key_id.values()}
+            from ..items.Items import item_id_to_name as _iid2name
+            gate_display_names  = {
+                kid: _iid2name.get(kid, f"Scenario Key {kid}")
+                for kid in scenario_to_key_id.values()
+            }
         else:
             scenario_to_gate_id = scenario_to_ring_item_id
             gate_display_names  = ring_display_names
@@ -791,6 +844,53 @@ class AoMCommandProcessor(ClientCommandProcessor):
         elif getattr(ctx, "_x_scenarios_threshold", None) is None:
             self.output("Final section mode: not beat_x_scenarios (no progress tracking)")
 
+    def _gate_entries(self):
+        """Enumerate this slot's scenario-gate items.
+
+        Returns ``(max_keys_on_keyrings, entries)`` where each entry is
+        ``(gate_item_id, gate_item_name, [(scenario id, display name)], held)``,
+        with each gate's scenarios sorted by scenario number.
+        The gate name is the exact AP item name, so it can be pasted straight
+        into ``!hint``.  Empty entry list when the option is off or slot data
+        has not arrived yet.
+        """
+        from ..locations.Scenarios import aomScenarioData
+        from ..items.Items import item_id_to_name
+
+        ctx = self.ctx
+        mk  = int(getattr(ctx.game_ctx, "max_keys_on_keyrings", 0))
+        if mk <= 0:
+            return mk, []
+
+        received     = set(ctx.game_ctx.received_items)
+        disabled_ids = set(getattr(ctx, "_disabled_campaign_ids", set()))
+        sid_to_name  = {s.global_number: s.display_name for s in aomScenarioData}
+        sid_to_camp  = {s.global_number: s.campaign.id  for s in aomScenarioData}
+
+        entries: list = []
+        if mk == 1:
+            scenario_to_key_id = getattr(ctx.game_ctx, "scenario_to_key_id", {}) or {}
+            for sid, kid in sorted(scenario_to_key_id.items()):
+                if sid_to_camp.get(sid) in disabled_ids:
+                    continue
+                name = item_id_to_name.get(kid, f"Scenario Key {kid}")
+                entries.append((kid, name, [(sid, sid_to_name.get(sid, str(sid)))], kid in received))
+        else:
+            ring_item_id_to_scenarios = getattr(ctx.game_ctx, "ring_item_id_to_scenarios", {}) or {}
+            ring_display_names        = getattr(ctx.game_ctx, "ring_display_names", {}) or {}
+            for rid in sorted(ring_item_id_to_scenarios):
+                sids = [
+                    s for s in ring_item_id_to_scenarios[rid]
+                    if sid_to_camp.get(s) not in disabled_ids
+                ]
+                if not sids:
+                    continue
+                name = ring_display_names.get(rid, item_id_to_name.get(rid, f"Scenario Key Ring {rid}"))
+                entries.append(
+                    (rid, name, [(s, sid_to_name.get(s, str(s))) for s in sorted(sids)], rid in received)
+                )
+        return mk, entries
+
     def _cmd_scenarios(self) -> None:
         """List scenario completion status by category, with section unlock summary."""
         from ..locations.Locations import aomLocationData, aomLocationType
@@ -912,27 +1012,22 @@ class AoMCommandProcessor(ClientCommandProcessor):
         if mk > 0:
             scenario_to_key_id        = getattr(ctx.game_ctx, "scenario_to_key_id", {}) or {}
             scenario_to_ring_item_id  = getattr(ctx.game_ctx, "scenario_to_ring_item_id", {}) or {}
-            ring_item_id_to_scenarios = getattr(ctx.game_ctx, "ring_item_id_to_scenarios", {}) or {}
-            ring_display_names        = getattr(ctx.game_ctx, "ring_display_names", {}) or {}
 
+            _, gate_entries = self._gate_entries()
+            all_gate_ids = [gid for gid, _n, _c, _h in gate_entries]
+            held_gates   = {gid for gid, _n, _c, held in gate_entries if held}
             if mk == 1:
-                all_gate_ids    = sorted({iid for iid in scenario_to_key_id.values()})
-                held_gates      = {iid for iid in all_gate_ids if iid in received}
                 self.output(f"=== Scenario Keys ===")
                 self.output(f"  Scenario Keys Found: {len(held_gates)}/{len(all_gate_ids)}")
             else:
-                all_gate_ids    = sorted(ring_item_id_to_scenarios.keys())
-                held_gates      = {iid for iid in all_gate_ids if iid in received}
                 self.output(f"=== Scenario Key Rings (max keys per ring: {mk}) ===")
                 self.output(f"  Key Rings Found: {len(held_gates)}/{len(all_gate_ids)}")
                 self.output("  Ring legend:")
-                for rid in all_gate_ids:
-                    rname = ring_display_names.get(rid, f"Ring {rid}")
-                    sids  = ring_item_id_to_scenarios.get(rid, [])
-                    held_mark = " (held)" if rid in held_gates else ""
-                    sid_to_name = {s.global_number: s.display_name for s in aomScenarioData}
-                    contents = ", ".join(sid_to_name.get(s, str(s)) for s in sids)
-                    self.output(f"    {rname}{held_mark}: {contents}")
+                for _gid, rname, contents, held in gate_entries:
+                    held_mark = " (held)" if held else ""
+                    self.output(f"    {rname}{held_mark}: "
+                                f"{', '.join(n for _s, n in contents)}")
+                self.output("  Use /keys for the ring legend with copy-paste !hint lines.")
             self.output(f"  You Have Keys For:")
             self.output("")
 
@@ -948,6 +1043,68 @@ class AoMCommandProcessor(ClientCommandProcessor):
                 if gid is None or gid not in held_gates:
                     continue
                 self.output(f"  {scenario.display_name}")
+
+    def _cmd_keys(self) -> None:
+        """Show which key unlocks which scenario, with !hint lines to copy."""
+        from ..locations.Scenarios import aomScenarioData
+
+        ctx = self.ctx
+        if not getattr(ctx, "slot", None):
+            self.output("Not connected — no slot data yet.")
+            return
+
+        mk, gate_entries = self._gate_entries()
+        if mk <= 0:
+            self.output("Scenario keys are disabled for this slot (max_keys_on_keyrings = 0).")
+            return
+        if not gate_entries:
+            self.output("No scenario gate items in this slot's data.")
+            return
+
+        label = "Scenario Keys" if mk == 1 else "Scenario Key Rings"
+        suffix = "" if mk == 1 else f" (max keys per ring: {mk})"
+        held_count = sum(1 for e in gate_entries if e[3])
+        scen_total = sum(len(e[2]) for e in gate_entries)
+        scen_held  = sum(len(e[2]) for e in gate_entries if e[3])
+
+        self.output(f"=== {label}{suffix} ===")
+        self.output(f"  Found: {held_count}/{len(gate_entries)}"
+                    f"   |   scenarios unlocked: {scen_held}/{scen_total}")
+
+        # --- Scenario -> gate, in campaign/chapter order ---------------------
+        # This is the lookup players actually want: "I want to play X, which
+        # key do I hint for?"  aomScenarioData is already ordered by campaign
+        # then chapter, so walking it gives grouped, sorted output for free.
+        sid_to_gate = {
+            sid: (name, held)
+            for _gid, name, contents, held in gate_entries
+            for sid, _sname in contents
+        }
+        self.output("")
+        self.output("  --- Which key unlocks which scenario ---")
+        current_campaign = None
+        for scenario in aomScenarioData:
+            gate = sid_to_gate.get(scenario.global_number)
+            if gate is None:
+                continue
+            if scenario.campaign is not current_campaign:
+                current_campaign = scenario.campaign
+                self.output(f"  [{current_campaign.campaign_name}]")
+            gate_name, held = gate
+            mark = "x" if held else " "
+            self.output(f"    [{mark}] {scenario.display_name}  ->  {gate_name}")
+
+        # --- Missing gates, with copy-paste hint lines -----------------------
+        missing = [e for e in gate_entries if not e[3]]
+        self.output("")
+        if not missing:
+            self.output(f"  You hold every {'key' if mk == 1 else 'key ring'} in this seed.")
+            return
+        self.output(f"  --- Missing ({len(missing)}) — copy a !hint line ---")
+        for _gid, name, contents, _held in missing:
+            self.output(f"    !hint {name}")
+            if mk > 1:
+                self.output(f"        unlocks: {', '.join(n for _s, n in contents)}")
 
     # ---------------------------------------------------------------------------
     # Civilization item commands — unit/myth unlocks and age unlocks only
@@ -1202,8 +1359,38 @@ class AoMCommandProcessor(ClientCommandProcessor):
     _cmd_mission   = _cmd_scenarios
     _cmd_missions  = _cmd_scenarios
     _cmd_progress  = _cmd_scenarios
+    _cmd_keyring   = _cmd_keys
+    _cmd_keyrings  = _cmd_keys
 
 
+
+    def _cmd_goal(self) -> None:
+        """Report your goal to the server manually. Only needed if you beat the
+        final scenario and the client declined to report it automatically (it
+        refuses when it cannot confirm the win, so that replayed or recovered
+        state can never end a seed by accident). Reporting a goal cannot be
+        undone."""
+        ctx = self.ctx
+        from .GameClient import GOAL_VICTORY_LOCATION_ID
+        if not ctx.game_ctx.ap_slot:
+            self.output("Not connected — connect first, then run /goal.")
+            return
+        from ..items.Items import aomItemData
+        if aomItemData.VICTORY.id not in ctx.game_ctx.received_items:
+            self.output(
+                "You do not have the Victory item yet, so there is no goal to report. "
+                "Beat 'A Place in My Dreams' first."
+            )
+            return
+        has_check = (GOAL_VICTORY_LOCATION_ID in ctx.game_ctx.sent_checks
+                     or GOAL_VICTORY_LOCATION_ID in ctx.game_ctx.server_known_checks)
+        if not has_check:
+            self.output(
+                "Warning: the final scenario's Victory check was never sent, so this "
+                "goal cannot be verified. Reporting it anyway, as you asked."
+            )
+        ctx._report_goal_if_earned(forced=True)
+        self.output("Goal reported to the server.")
 
     def _cmd_purge_current_seed_data(self) -> None:
         """Start a fresh playthrough of the current seed+slot. Generates a new
@@ -1305,6 +1492,55 @@ class AoMCommandProcessor(ClientCommandProcessor):
         self.output(f"Saved new AoMR user folder: {folder}")
         self.output("Reconnect (or restart the client) to apply the new folder.")
 
+
+    def _cmd_logs(self) -> None:
+        """Save one zip on your Desktop with everything needed to troubleshoot:
+        client logs, seed options (gods, keys, shop), installed XS files, the
+        AI echo log, local progress and process state. Send that file to
+        whoever maintains this apworld when you report a bug."""
+        import functools
+        from . import debug_bundle as DB
+        ctx = self.ctx if isinstance(self.ctx, AoMContext) else None
+        self.output("Collecting debug info… (a few seconds)")
+
+        def finish(path, err=None):
+            if err is not None:
+                self.output(f"Could not write the debug bundle: {err!r}")
+                self.output("Send your client log instead -- it is in the "
+                            "'logs' folder next to the Archipelago launcher.")
+                return
+            DB.reveal(path)
+            self.output("Debug bundle saved:")
+            self.output(f"  {path}")
+            self.output("Send that ONE file to the developer who maintains "
+                        "the AoM Retold apworld (post it wherever you report "
+                        "bugs for this game), along with a sentence about "
+                        "what you were doing when the problem happened.")
+            self.output("It contains your logs, seed options, installed "
+                        "script files and local progress. Your server "
+                        "password is not included.")
+
+        async def go():
+            try:
+                path = await asyncio.get_event_loop().run_in_executor(
+                    None, functools.partial(DB.build_bundle, ctx))
+            except Exception as e:      # build_bundle is defensive, but the
+                finish(None, e)         # disk can still be full / read-only
+                return
+            finish(path)
+
+        if ctx is None:                 # no context: still worth a log bundle
+            try:
+                finish(DB.build_bundle(None))
+            except Exception as e:
+                finish(None, e)
+            return
+        Utils.async_start(go())
+
+    def _cmd_aom_logs(self) -> None:
+        # Legacy alias for /logs. No docstring: CommandProcessor only lists
+        # commands that have one, so this stays out of /help.
+        self._cmd_logs()
 
     def _cmd_gods(self) -> None:
         """Show the randomized major god for each active scenario.
@@ -1576,6 +1812,10 @@ class AoMContext(CommonContext):
             client_interface=self,
         )
         self._game_loop_task: Optional[asyncio.Task] = None
+        # One auto-launch of the game per client session, on first slot connect.
+        self._auto_launched = False
+        # Set from the Connected packet; see _report_goal_if_earned.
+        self._goal_location_server_checked = False
 
     @staticmethod
     def _prompt_for_folder() -> str:
@@ -1676,6 +1916,8 @@ class AoMContext(CommonContext):
 
     def _on_connected(self, args: dict) -> None:
         slot_data = args.get("slot_data", {})
+        # Kept verbatim for /logs (slot_data.json in the debug bundle).
+        self._raw_slot_data = dict(slot_data)
 
         # Populate cache identity fields FIRST — cache_folder is derived from these,
         # and all disk state (sent_checks, shop state, trap state) is loaded from it.
@@ -1699,8 +1941,16 @@ class AoMContext(CommonContext):
         self.game_ctx.trap_queue           = []
         self.game_ctx.trap_ack_nonce       = 0
         self.game_ctx.purchased_slots      = set()
+        self.game_ctx.live_victory_seen    = False
 
         server_checks = set(args.get("checked_locations", []))
+
+        # Goal provenance, half one: did the server already know the goal
+        # location was checked before this connect?  That is the only proof a
+        # goal earned in an earlier session really happened, and it survives a
+        # cache purge, a client reinstall and a move to another machine.
+        from .GameClient import GOAL_VICTORY_LOCATION_ID
+        self._goal_location_server_checked = GOAL_VICTORY_LOCATION_ID in server_checks
 
         # Load persisted state for this session from disk.
         # Because cache_folder is uniquely scoped to server/seed/slot/world_id,
@@ -1715,7 +1965,7 @@ class AoMContext(CommonContext):
             from .. import aomWorld
             logger.info(f"AoMR apworld version: {aomWorld.apworld_version}")
         except Exception:
-            logger.info("AoMR apworld version: unknown (pre-1.4.0 build)")
+            logger.info("AoMR apworld version: unknown (pre-1.3.7 build)")
 
         load_or_create_session_id(self.game_ctx)
         load_sent_checks(self.game_ctx)
@@ -1883,16 +2133,37 @@ class AoMContext(CommonContext):
         self.game_ctx.log_start_offset = 0
         self._start_game_loop()
 
+        # Auto-launch the game after the first successful slot connect — the
+        # intended play order is connect first, then start AoM so it picks up
+        # the freshly written state/trigger files. Skipped when the game is
+        # already running.
+        if not self._auto_launched:
+            self._auto_launched = True
+            if _is_aomr_running():
+                logger.info("AoM: Retold is already running — skipping auto-launch.")
+            elif _launch_aomr_via_steam():
+                logger.info("Launching AoM: Retold via Steam...")
+
     def _drain_ai_log_checks(self, valid_pool: set) -> set:
         """Parse the current AI output log for AP_CHECK ids that belong to
         `valid_pool` (this slot's still-missing locations) and aren't already
         tracked locally.  Read-only; the caller decides what to do with the
-        result.  Uses the same UTF-16-LE decode as read_new_checks.  No
-        "APAI startup." session gate here — dedupe against sent_checks and
-        the valid-pool filter make leniency safe, and the startup line may
-        have been in a previously truncated prefix."""
+        result.  Uses the same UTF-16-LE decode as read_new_checks.
+
+        The log lives outside the per-session cache and is only truncated on
+        connect, so a previous playthrough of a DIFFERENT generation can leave
+        AP_CHECK lines in it.  `valid_pool` is no defence there: location ids
+        are fixed per game, so on a fresh slot every stale id is "missing" and
+        would replay — including the final Victory location, which instantly
+        goals the new slot.  So only ids echoed after an AP_XS_BUILD stamp
+        that THIS session wrote are recovered; a log from another seed (or a
+        first-ever connect, which has nothing to recover) yields nothing."""
         import re
         if not valid_pool:
+            return set()
+        from .GameClient import load_xs_build_stamps
+        known_stamps = load_xs_build_stamps(self.game_ctx)
+        if not known_stamps:
             return set()
         log_file = self.game_ctx.ai_output_file
         if not log_file.exists():
@@ -1906,13 +2177,48 @@ class AoMContext(CommonContext):
         if len(file_bytes) % 2 != 0:
             file_bytes = file_bytes[:-1]
         content = file_bytes.decode("utf-16-le", errors="ignore")
-        found = {int(m) for m in re.findall(r"AP_CHECK:(\d+)", content)}
+        found: set = set()
+        trusted = False
+        for match in re.finditer(r"AP_XS_BUILD:(\S+)|AP_CHECK:(\d+)", content):
+            stamp, loc = match.group(1), match.group(2)
+            if stamp is not None:
+                trusted = stamp in known_stamps
+            elif trusted:
+                found.add(int(loc))
         return {
             loc_id for loc_id in found
             if loc_id in valid_pool
             and loc_id not in self.game_ctx.sent_checks
             and loc_id not in self.game_ctx.server_known_checks
         }
+
+    def _report_goal_if_earned(self, forced: bool = False) -> bool:
+        """Send CLIENT_GOAL only when the Victory item can be traced to the
+        player actually winning FotT 32.
+
+        Receiving the item is not proof on its own: the connect-time
+        ReceivedItems packet replays the whole inventory, so any path that puts
+        the goal location into sent_checks -- a recovered log line, a resent
+        cache, an admin grant -- would otherwise goal the slot instantly and
+        unrecoverably.  A real win leaves exactly one of two traces:
+
+          * the running game echoed the goal check this session, or
+          * the server already had the goal location checked at connect.
+
+        Anything else is refused and left to /goal, which passes forced=True.
+        Returns True if the goal was reported."""
+        if forced or self.game_ctx.live_victory_seen or self._goal_location_server_checked:
+            Utils.async_start(
+                self.send_msgs([{"cmd": "StatusUpdate", "status": ClientStatus.CLIENT_GOAL}])
+            )
+            return True
+        logger.warning(
+            "Archipelago: received the Victory item, but this client never saw you "
+            "beat 'A Place in My Dreams' and the server has no record of that check. "
+            "NOT reporting the goal -- doing so would end the seed. If you really did "
+            "just win, type /goal to report it."
+        )
+        return False
 
     def _handle_received_items(self, args: dict) -> None:
         index: int = args.get("index", 0)
@@ -1926,44 +2232,52 @@ class AoMContext(CommonContext):
                 logger.warning(f"Unknown item ID received: {item_id}")
                 continue
             if item_data.item_name == "Victory":
-                Utils.async_start(
-                    self.send_msgs([{"cmd": "StatusUpdate", "status": ClientStatus.CLIENT_GOAL}])
-                )
+                self._report_goal_if_earned()
             item_ids.append(item_id)
 
-        # Key Ring fan-out — when a Scenario Key Ring item arrives, queue a
-        # LocationChecks on every `Key for ...` virtual location for the
-        # scenarios this ring carries.  The server delivers each Scenario
-        # Key item back to the player and broadcasts a standard ItemSend
-        # event ("test found their <Scenario> Scenario Key (Key for ...)") to
-        # every player in the room — same UX as gem-shop purchases.
-        # Skipped on the connect-time resend (index==0) to avoid spam; the
-        # initial sweep already re-fires LocationChecks for items received
-        # before the disconnect, so any keys earned earlier are still claimed.
-        if index > 0:
-            ring_id_to_scenarios = getattr(
-                self.game_ctx, "ring_item_id_to_scenarios", {}
-            ) or {}
+        # Key Ring handling.  Announce (index > 0 only, avoids login spam):
+        # log which scenarios a freshly arrived ring unlocks.  Legacy fan-out
+        # (runs on EVERY index, including the connect-time index==0 batch):
+        # seeds from older apworld versions carry `Key for ...` virtual
+        # locations that must be checked when their ring arrives.  Running on
+        # index==0 heals rings that arrived while the client was offline and
+        # the precollected starter ring, whose checks were previously stuck
+        # forever.  New seeds ship an empty scenario_to_key_delivery_loc_id
+        # map, so the fan-out is a no-op there.  Dedupe vs checked_locations
+        # keeps the connect-time sweep idempotent.
+        ring_id_to_scenarios = getattr(
+            self.game_ctx, "ring_item_id_to_scenarios", {}
+        ) or {}
+        if ring_id_to_scenarios:
             scenario_to_kd = getattr(
                 self.game_ctx, "scenario_to_key_delivery_loc_id", {}
             ) or {}
-            if ring_id_to_scenarios and scenario_to_kd:
-                _kd_locs: list[int] = []
-                for _rid in item_ids:
-                    _sids = ring_id_to_scenarios.get(_rid)
-                    if not _sids:
-                        continue
-                    for _sid in _sids:
-                        _kd = scenario_to_kd.get(_sid)
-                        # Only check locations the player hasn't already
-                        # claimed (avoid duplicate-check warnings from the
-                        # server when a ring is re-received during a reconnect).
-                        if _kd is not None and _kd not in self.checked_locations:
-                            _kd_locs.append(_kd)
-                if _kd_locs:
-                    Utils.async_start(
-                        self.send_msgs([{"cmd": "LocationChecks", "locations": _kd_locs}])
+            _ring_names = getattr(self.game_ctx, "ring_display_names", {}) or {}
+            _sid_to_display: dict[int, str] = {}
+            if index > 0:
+                from ..locations.Scenarios import aomScenarioData as _ScenAnn
+                _sid_to_display = {
+                    s.global_number: s.display_name for s in _ScenAnn
+                }
+            _kd_locs: list[int] = []
+            for _rid in item_ids:
+                _sids = ring_id_to_scenarios.get(_rid)
+                if not _sids:
+                    continue
+                if index > 0:
+                    _ring_label = _ring_names.get(_rid, f"Scenario Key Ring ({_rid})")
+                    _scen_list = ", ".join(
+                        _sid_to_display.get(_sid, str(_sid)) for _sid in _sids
                     )
+                    logger.info(f"{_ring_label} unlocks: {_scen_list}")
+                for _sid in _sids:
+                    _kd = scenario_to_kd.get(_sid)
+                    if _kd is not None and _kd not in self.checked_locations:
+                        _kd_locs.append(_kd)
+            if _kd_locs:
+                Utils.async_start(
+                    self.send_msgs([{"cmd": "LocationChecks", "locations": _kd_locs}])
+                )
 
         # Progressive Wonder notification — when a copy arrives, count the new
         # total and emit a chat line describing the cumulative state.  Tiered
@@ -2183,6 +2497,10 @@ def main(
         name:     optional initial slot name
     """
     Utils.init_logging("Age Of Mythology Retold Client")
+    # Ring-buffer the log from the first line: /logs ships the tail even
+    # when the log file rotated or the interesting line scrolled hours ago.
+    from . import debug_bundle as _DB
+    _DB.install_breadcrumbs()
 
     # Resolve the AoMR user folder before starting the async loop.
     # Order: saved value -> auto-detect (confirmed) -> manual folder picker.

@@ -160,6 +160,7 @@ from .Options import (Random_Major_Gods, ForceDifferentGod, ExtraFinalMissionAge
     ChineseMajorGods,
     JapaneseMajorGods,
     AztecMajorGods,
+    DisableDemeterFreyr,
     # MoreFrequentDLCGods,  # hidden from players; uncomment to re-expose
     NewAtlantis,
     GoldenGift,
@@ -202,9 +203,11 @@ class aomWebWorld(WebWorld):
             FottNorseCampaign,
             NewAtlantis,
             GoldenGift,
-            # HOTFIX: PillarsOfTheGods + OptionalObjectivesAreLocations hidden
-            # (Visibility.none) until fully wired — restore here when ready.
+            # HOTFIX: PillarsOfTheGods hidden (Visibility.none) until fully
+            # wired — restore here when ready.
             Relicsanity,
+            # HOTFIX: OptionalObjectivesAreLocations hidden (Visibility.none)
+            # until ready — restore here when it ships.
             ExcludeScenario30,
             MaxKeysOnKeyrings,
         ]),
@@ -225,6 +228,7 @@ class aomWebWorld(WebWorld):
             ChineseMajorGods,
             JapaneseMajorGods,
             AztecMajorGods,
+            DisableDemeterFreyr,
             # MoreFrequentDLCGods,  # hidden from players; uncomment to re-expose
         ]),
         OptionGroup("Item Pool", [
@@ -607,7 +611,7 @@ class aomWorld(World):
 
     # Bump on every release.  The client logs this at connect so support can
     # verify which apworld build produced a log without asking the player.
-    apworld_version = "1.4.0"
+    apworld_version = "1.3.7"
 
     item_names = set(item.item_name for item in Items.aomItemData)
     location_names = set(location.global_name() for location in Locations.aomLocationData)
@@ -738,6 +742,8 @@ class aomWorld(World):
         self._allowed_god_ids: set[int] = set(_ALL_GODS_WITH_ATLANTIS) - {
             g for civ in self.excluded_civs for g in _CIV_GODS.get(civ, set())
         }
+        if bool(self.options.disable_demeter_freyr.value):
+            self._allowed_god_ids -= {13, 14}
 
         if _rmg_on:
             self.god_assignments: dict[int, int] = self._generate_god_assignments()
@@ -802,11 +808,8 @@ class aomWorld(World):
 
         # Optional-objective-sanity flag — Regions.py filters OPTIONAL_OBJECTIVE
         # locations out when off, and the location counts below honor it.
-        # HOTFIX: optional objectives are not fully wired yet — force OFF
-        # regardless of the YAML option.  Revert to the line below when ready.
-        # self.optional_objectives_enabled: bool = bool(
-        #     self.options.optional_objectives_are_locations.value
-        # )
+        # HOTFIX: forced off until optional-objective checks are player-ready;
+        # restore `bool(self.options.optional_objectives_are_locations.value)`.
         self.optional_objectives_enabled: bool = False
 
         # Local-filler staging list: filler items destined for local-only
@@ -2527,56 +2530,11 @@ class aomWorld(World):
         Rules.set_rules(self)
 
     def pre_fill(self) -> None:
-        """Pre-fill phase.  Two responsibilities:
-
-          1. When `max_keys_on_keyrings >= 2`, plando each scenario's
-             individual Scenario Key item onto its `Key for ...` virtual
-             location on this player's own slot.  When the player later
-             receives a Key Ring item, the client auto-checks those
-             locations and the server broadcasts standard `ItemSend`
-             events for every Scenario Key the ring delivers — matching
-             the gem-shop UX.
-
-          2. Place locally-staged filler items into this player's own
-             unfilled locations using `fast_fill` (only when
-             `local_filler_frequency > 0` and the multiworld has more
-             than one player).
-        """
-        from BaseClasses import Item as _Item, ItemClassification as _IC
-
-        # --- Key delivery plando (max >= 2) ---
-        if int(getattr(self, "max_keys_on_keyrings", 0)) >= 2:
-            from .locations.Locations import (
-                KEY_DELIVERY_SCENARIO_TO_LOC_ID as _KD_S2L,
-                location_id_to_name as _lid2name,
-            )
-            from .locations.Scenarios import aomScenarioData
-            disabled = self.disabled_campaigns
-            for scen in aomScenarioData:
-                if scen.campaign in disabled:
-                    continue
-                sid = scen.global_number
-                key_iid = self.scenario_to_key_id.get(sid)
-                loc_id  = _KD_S2L.get(sid)
-                if key_iid is None or loc_id is None:
-                    continue
-                loc_name = _lid2name.get(loc_id)
-                if not loc_name:
-                    continue
-                try:
-                    loc = self.multiworld.get_location(loc_name, self.player)
-                except KeyError:
-                    continue
-                if loc.item is not None:
-                    continue  # already filled (shouldn't happen)
-                key_name = Items.item_id_to_name.get(key_iid, f"key_{key_iid}")
-                # Match the ScenarioKey catalog classification (progression) so
-                # the AP client renders the per-scenario delivery as purple,
-                # matching the Key Ring that produced it — not teal/filler.
-                ap_item = _Item(key_name, _IC.progression, key_iid, self.player)
-                loc.place_locked_item(ap_item)
-
-        # --- Local-filler fast_fill (unchanged) ---
+        """Pre-fill phase.  Places locally-staged filler items into this
+        player's own unfilled locations using `fast_fill` (only when
+        `local_filler_frequency > 0` and the multiworld has more than one
+        player)."""
+        # --- Local-filler fast_fill ---
         if self.local_filler_items:
             from Fill import fast_fill
             unfilled = self.multiworld.get_unfilled_locations(self.player)
@@ -2681,20 +2639,10 @@ class aomWorld(World):
         }
         data["starter_ring_item_id"]      = self.starter_ring_item_id
         data["starter_scenario_key_ids"]  = list(self.starter_scenario_key_ids)
-        # Key delivery locations (max >= 2): client auto-checks these on ring
-        # receipt so the server broadcasts standard ItemSend events for each
-        # bundled Scenario Key.
-        if int(self.max_keys_on_keyrings) >= 2:
-            from .locations.Locations import KEY_DELIVERY_SCENARIO_TO_LOC_ID as _KD_S2L
-            from .locations.Scenarios import aomScenarioData
-            data["scenario_to_key_delivery_loc_id"] = {
-                s.global_number: _KD_S2L[s.global_number]
-                for s in aomScenarioData
-                if s.campaign not in self.disabled_campaigns
-                and s.global_number in _KD_S2L
-            }
-        else:
-            data["scenario_to_key_delivery_loc_id"] = {}
+        # Legacy field: "Key for ..." delivery locations are no longer
+        # generated (rings gate scenarios directly), but the client still
+        # reads this map so it can heal in-flight seeds from older versions.
+        data["scenario_to_key_delivery_loc_id"] = {}
         # Per-scenario display label keyed by global_number.  Lets the client
         # render /progress from structured data rather than parsing item-name
         # strings — avoids the "NA " double-prefix / missing-prefix bug.

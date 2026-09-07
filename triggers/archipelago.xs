@@ -609,7 +609,8 @@ int gAPAgeCap      = -1;
 bool gAPRandomMajorGods  = false;
 // DLC major-god (Demeter/Freyr) two-stage civ swap. trPlayerSetCiv to a
 // DLC civ name silently no-ops unless we first go through "Nature" and
-// wait at least one second.  See APApplyDLCCivSwap below.
+// defer the DLC set to the next trigger tick (NOT a full second — a late
+// swap leaves the player on Nature).  See APApplyDLCCivSwap below.
 bool gAPDLCSwapPending = false;
 int  gAPDLCSwapTime    = 0;
 bool gHasGreek     = false;
@@ -1073,8 +1074,9 @@ void APSetPlayerCiv()
     // APDisableAllNorseAgeTechs (etc.) would see them as "active" and skip
     // them, leaving Mythic available even when the player lacks those unlocks.
     // DLC majors (Demeter / Freyr) need a two-stage swap: set Nature first,
-    // wait ~1s, then set the DLC civ + activate ArchaicAge<God>.  Otherwise
-    // trPlayerSetCiv silently no-ops and the player stays on the vanilla civ.
+    // then next trigger tick set the DLC civ + activate ArchaicAge<God>.
+    // Otherwise trPlayerSetCiv silently no-ops and the player stays on the
+    // vanilla civ.  Timing is one rule evaluation, not a wall-clock second.
     // Bootstrap stage 2 of APActivateScenario waits on gAPDLCSwapPending.
     if (gAPMajorGod == cAPMajorDemeter || gAPMajorGod == cAPMajorFreyr
         || gAPMajorGod == cAPMajorNuwa || gAPMajorGod == cAPMajorFuxi || gAPMajorGod == cAPMajorShennong
@@ -3363,6 +3365,25 @@ runImmediately
         // ---- Towers ----
         trPlayerTimeshiftAddEntry(1, "SentryTower", 1.0, 1.0);
         trPlayerEnableTimeshift(1, true);
+
+        // Aztec rolls only: the Temple's bottom command row is full
+        // (SetGatherPoint 3,0 / Eject 3,1 / AutoAssignDevotedUnits 3,2 /
+        // AutoSupplyAutoAssignDevotedUnits 3,3 / MoveNearbyPriestToUnit 3,4 /
+        // Delete 3,5), and the engine-placed Timeshift button has nowhere to
+        // go — leaving the player unable to timeshift onto the spires, which
+        // this scenario requires.  The Timeshift button itself cannot be
+        // moved, so move the two Aztec devotion commands up to the free
+        // (2,0)/(2,1) slots instead.  Scenario-scoped: normal play is
+        // unaffected.
+        if (gAPMajorGod == cAPMajorHuitzilopochtli ||
+            gAPMajorGod == cAPMajorTezcatlipoca ||
+            gAPMajorGod == cAPMajorQuetzalcoatl)
+        {
+            trProtounitRemoveCommand("Temple", 1, "AutoAssignDevotedUnits");
+            trProtounitRemoveCommand("Temple", 1, "AutoSupplyAutoAssignDevotedUnits");
+            trProtounitAddCommand("Temple", 1, "AutoAssignDevotedUnits", 2, 0);
+            trProtounitAddCommand("Temple", 1, "AutoSupplyAutoAssignDevotedUnits", 2, 1);
+        }
     }
 
     xsEnableRule("APApplyItems");
@@ -3437,8 +3458,8 @@ runImmediately
 }
 
 // APApplyDLCCivSwap â€" second stage of the DLC major-god civ swap kicked off by
-// APSetPlayerCiv.  Waits ~1s after the trPlayerSetCiv(1, "Nature") call so
-// the engine has time to register the swap, then sets the DLC civ + flips
+// APSetPlayerCiv.  Fires on the first rule evaluation after the
+// trPlayerSetCiv(1, "Nature") call, then sets the DLC civ + flips
 // ArchaicAge<God> to status 2, force-disables every civ's age techs again
 // (since trPlayerSetCiv re-enables them), and finally calls
 // APActivateScenarioStage2 to run the rest of the per-scenario bootstrap.
@@ -3446,8 +3467,12 @@ rule APApplyDLCCivSwap
 highFrequency
 inactive
 {
-    // xsGetTime() is milliseconds — wait the full documented ~1 second.
-    if (xsGetTime() - gAPDLCSwapTime < 1000) { return; }
+    // Defer only to the NEXT rule evaluation after the Nature swap (v1.3.6
+    // shipped this threshold and DLC swaps worked).  Do NOT raise this to a
+    // full second: the engine only binds the new civ's major god cleanly in
+    // the first moments of scenario init, so a late trPlayerSetCiv leaves
+    // the player stuck on Nature with no god (seen on FotT 7 with Freyr).
+    if (xsGetTime() - gAPDLCSwapTime < 1) { return; }
 
     if (gAPMajorGod == cAPMajorDemeter)
     {

@@ -342,6 +342,15 @@ class AztecMajorGods(Toggle):
     default = 0
 
 
+class DisableDemeterFreyr(Toggle):
+    """Remove Demeter and Freyr from the random major god pool.
+
+Only applies when Random Major Gods is enabled."""
+    internal_name = "disable_demeter_freyr"
+    display_name  = "Disable Demeter and Freyr"
+    default = 0
+
+
 # class MoreFrequentDLCGods(Toggle):
 #     """Demeter and Freyr are more likely as random major gods.
 #     If the random major god is Greek, you're more likely to play as Demeter and if the random major god is Norse Freyr is more likely.
@@ -435,7 +444,7 @@ class OptionalObjectivesAreLocations(Toggle):
     internal_name = "optional_objectives_are_locations"
     display_name  = "Optional Objectives Are Locations"
     default = 0
-    # HOTFIX: feature not fully wired yet — hide from players. Remove when ready.
+    # HOTFIX: hidden until optional-objective checks are player-ready.
     visibility = Visibility.none
 
 
@@ -490,6 +499,7 @@ class AomOptions(PerGameCommonOptions):
     shuffle_chinese_major_gods:         ChineseMajorGods
     shuffle_japanese_major_gods:        JapaneseMajorGods
     shuffle_aztec_major_gods:           AztecMajorGods
+    disable_demeter_freyr:              DisableDemeterFreyr
     # more_frequent_dlc_gods:           MoreFrequentDLCGods  # hidden from players; uncomment to re-expose
     extra_final_mission_age_unlocks:    ExtraFinalMissionAgeUnlocks
     hero_abilities:                     HeroAbilities

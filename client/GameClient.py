@@ -276,6 +276,13 @@ AP_LOCKED_PREFIX = "AP_LOCKED:"
 AP_SHOP_PREFIX   = "AP_SHOP:"
 AP_TRAP_PREFIX   = "AP_TRAP_FIRED:"
 AP_RAND_GP_PREFIX = "AP_RAND_GP:"
+AP_XS_BUILD_PREFIX = "AP_XS_BUILD:"
+XS_BUILD_STAMPS_FILENAME = "ap_xs_builds.json"
+
+# Seconds to wait after a scenario's "APAI startup." line before concluding
+# that a missing AP_XS_BUILD echo means stale cached trigger XS rather than a
+# stamp that simply hasn't been flushed to the log yet.
+XS_BUILD_GRACE_S = 30.0
 
 GEM_ITEM_ID = 9998  # aomItemData.GEM
 SHOP_SCENARIO_ID = 0  # reserved scenario ID for the shop
@@ -297,6 +304,12 @@ VICTORY_LOCATION_IDS: frozenset = frozenset(
     for chapter in chapters
 )
 
+
+# The one goal location.  Rules.py locks the single Victory item to FotT 32's
+# Victory location, so every legitimate goal traces back to this id being
+# checked -- which is what lets the client refuse to report a goal that came
+# from anywhere else (replayed inventory, recovered log lines, admin grants).
+GOAL_VICTORY_LOCATION_ID: int = aomLocationData.FOTT_32_VICTORY.id
 
 # -----------------------------------------------------------------------
 # Context
@@ -365,6 +378,20 @@ class AoMGameContext:
     server_known_checks: set[int] = field(default_factory=set)
     # Locked-scenario warnings already shown this connection.
     locked_warning_campaigns: set[str] = field(default_factory=set)
+    # Stale-trigger detection.  generate_ap_ai_xs stamps a fresh build
+    # fingerprint into ap_ai_runtime.xs on every connect; archipelago.xs echoes
+    # it back as AP_XS_BUILD once per scenario.  A stamp that doesn't match
+    # (or never arrives) means AoM is running trigger XS it cached at launch,
+    # so this connection's fixes and slot data are not actually in play.
+    # True once the live game loop has parsed the goal Victory check out of the
+    # AI output log this connection -- i.e. this process watched the player win
+    # FotT 32.  Never persisted: a goal earned in an earlier session is proven
+    # instead by the server's connect-time checked_locations.
+    live_victory_seen: bool = False
+    xs_build_stamp: str = ""        # fingerprint written this connection
+    xs_build_warned: bool = False   # one-shot guard for the warning
+    xs_startup_count: int = 0       # "APAI startup." lines seen last poll
+    xs_startup_seen_at: float = 0.0 # time.time() when the current one appeared
     # Scenario unlock items (max_keys_on_keyrings option).
     #   max == 0 -> feature off; none of these fields are populated.
     #   max == 1 -> per-scenario Scenario Key items in the multiworld.
@@ -580,6 +607,14 @@ def generate_ap_ai_xs(ctx: AoMGameContext, mods_local_dir: Path) -> None:
     try:
         runtime_path.write_text(content, encoding="utf-8")
         logger.info(f"Generated {runtime_path} with {generated_count} AP bridge functions.")
+        # Only trust the fingerprint once it is actually on disk, so a failed
+        # write can't make read_new_checks expect a stamp that was never
+        # installed.  Also re-arms the one-shot warning for this connection.
+        ctx.xs_build_stamp     = _stamp
+        record_xs_build_stamp(ctx, _stamp)
+        ctx.xs_build_warned    = False
+        ctx.xs_startup_count   = 0
+        ctx.xs_startup_seen_at = 0.0
     except Exception as ex:
         logger.error(f"Failed to write {APAI_RUNTIME_FILENAME}: {ex}")
 
@@ -1257,6 +1292,38 @@ def load_shop_state(ctx: AoMGameContext) -> None:
         ctx.purchased_slots = set()
 
 
+def record_xs_build_stamp(ctx: AoMGameContext, stamp: str) -> None:
+    """Remember an AP_XS_BUILD fingerprint this session wrote into
+    ap_ai_runtime.xs.  The AI output log lives outside the per-session cache
+    and survives across seeds, so these stamps are the only proof that a run
+    of AP_CHECK lines in that log was produced by THIS session rather than by
+    a previous playthrough of a different generation."""
+    import json
+    try:
+        ctx.cache_folder.mkdir(parents=True, exist_ok=True)
+        path = ctx.cache_folder / XS_BUILD_STAMPS_FILENAME
+        ordered = [s for s in _read_xs_build_stamps(path) if s != stamp]
+        ordered.append(stamp)
+        path.write_text(json.dumps({"stamps": ordered[-50:]}), encoding="utf-8")
+    except Exception as ex:
+        logger.warning(f"Failed to record XS build stamp: {ex}")
+
+
+def _read_xs_build_stamps(path: Path) -> list:
+    import json
+    try:
+        if path.exists():
+            return list(json.loads(path.read_text(encoding="utf-8")).get("stamps", []))
+    except Exception as ex:
+        logger.warning(f"Failed to read XS build stamps {path}: {ex}")
+    return []
+
+
+def load_xs_build_stamps(ctx: AoMGameContext) -> set:
+    """Every AP_XS_BUILD fingerprint written for the current session."""
+    return set(_read_xs_build_stamps(ctx.cache_folder / XS_BUILD_STAMPS_FILENAME))
+
+
 def save_sent_checks(ctx: AoMGameContext) -> None:
     """Persist sent_checks to the session cache directory so dropped checks survive restarts."""
     import json
@@ -1348,6 +1415,65 @@ def _send_shop_hints(ctx: AoMGameContext, slot_id: str) -> None:
         ctx.client_interface.send_mission_hints((count, count))
 
 
+def _warn_if_stale_trigger_xs(ctx: AoMGameContext, startup_count: int, build_stamp: str) -> None:
+    """Compare the AP_XS_BUILD fingerprint the running game echoed against the
+    one this connection stamped into ap_ai_runtime.xs, and warn once if AoM is
+    executing trigger XS it cached at launch.
+
+    AoM compiles the trigger/AI scripts when it starts and does not reload them
+    for a scenario launched later in the same run.  A player who updates the
+    apworld (or just connects) without a full quit-to-desktop keeps playing the
+    OLD archipelago.xs / aom_state.xs, so fixes and slot data silently do not
+    apply — the failure mode is invisible in-game, which is exactly why this
+    check exists.
+
+    Two detectable cases:
+      * mismatch — a stamp arrived but it is from an earlier connection.
+      * missing  — a scenario started (APAI startup.) and no stamp followed
+                   within XS_BUILD_GRACE_S, meaning the cached archipelago.xs
+                   predates APVersionSignal entirely.
+
+    Warns at most once per connection; `generate_ap_ai_xs` re-arms it.
+    Caller: `read_new_checks` in this module.
+    """
+    import time
+
+    if ctx.xs_build_warned or not ctx.xs_build_stamp or startup_count <= 0:
+        return
+
+    # Track when the current scenario's startup line first appeared so the
+    # "missing" case can wait out a grace period instead of firing on the poll
+    # that races the game's own write.
+    if startup_count != ctx.xs_startup_count:
+        ctx.xs_startup_count   = startup_count
+        ctx.xs_startup_seen_at = time.time()
+
+    advice = (
+        "fully RESTART Age of Mythology (quit to desktop and relaunch) with the "
+        "AP client still connected, then start the scenario again."
+    )
+
+    if build_stamp:
+        if build_stamp == ctx.xs_build_stamp:
+            return
+        logger.warning(
+            f"Archipelago: the running game is using trigger scripts from an earlier "
+            f"session (game reports build {build_stamp}, this connection installed "
+            f"{ctx.xs_build_stamp}). Item unlocks, god assignments and checks may be "
+            f"wrong or missing. To fix: {advice}"
+        )
+        ctx.xs_build_warned = True
+        return
+
+    if ctx.xs_startup_seen_at and (time.time() - ctx.xs_startup_seen_at) > XS_BUILD_GRACE_S:
+        logger.warning(
+            f"Archipelago: the running game never reported its trigger-script build, "
+            f"so it is running a cached copy from before this client session. Item "
+            f"unlocks, god assignments and checks may be wrong or missing. To fix: {advice}"
+        )
+        ctx.xs_build_warned = True
+
+
 def read_new_checks(ctx: AoMGameContext) -> list[int]:
     """Tail the AoMR AI echo log and return any newly-detected location ids.
 
@@ -1414,6 +1540,8 @@ def read_new_checks(ctx: AoMGameContext) -> list[int]:
     new_checks = []
     trap_signals = 0   # AP_TRAP_FIRED lines since the last "APAI startup." in this file
     in_current_session = False
+    startup_count = 0  # "APAI startup." lines in this file (one per scenario load)
+    build_stamp = ""   # AP_XS_BUILD fingerprint echoed since the last startup
 
     try:
         for line in content.splitlines():
@@ -1428,6 +1556,8 @@ def read_new_checks(ctx: AoMGameContext) -> list[int]:
                 trap_signals = 0
                 ctx.trap_ack_nonce = 0
                 in_current_session = True
+                startup_count += 1
+                build_stamp = ""
                 continue
 
             # Ignore anything before the first startup line in the current log.
@@ -1485,6 +1615,12 @@ def read_new_checks(ctx: AoMGameContext) -> list[int]:
                 trap_signals += 1
                 continue
 
+            if AP_XS_BUILD_PREFIX in line:
+                m = re.search(r"AP_XS_BUILD:(\S+)", line)
+                if m:
+                    build_stamp = m.group(1)
+                continue
+
             # AP_SHOP_PREFIX parsing removed — in-game shop is no longer the
             # purchase path.  All gem-shop buys come through the AP client GUI
             # (ApClient._ap_client_buy_shop_slot).  Any stray AP_SHOP lines from
@@ -1497,9 +1633,15 @@ def read_new_checks(ctx: AoMGameContext) -> list[int]:
             if loc_id not in ctx.sent_checks and loc_id not in ctx.server_known_checks:
                 new_checks.append(loc_id)
                 ctx.sent_checks.add(loc_id)
+                if loc_id == GOAL_VICTORY_LOCATION_ID:
+                    # Reached only from inside the `in_current_session` gate, so
+                    # this is a win echoed by the running game, not a replay.
+                    ctx.live_victory_seen = True
 
     except Exception as ex:
         logger.error(f"Failed to parse AI output file: {ex}")
+
+    _warn_if_stale_trigger_xs(ctx, startup_count, build_stamp)
 
     # Process trap signals: trap_signals counts only AP_TRAP_FIRED lines since
     # the last "APAI startup." line, so it's already scoped to the current

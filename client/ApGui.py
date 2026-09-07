@@ -596,6 +596,16 @@ class AoMManager(GameManager):
 
             self.build_scenarios_tab()
 
+            # The Keys sub-tab only exists when scenario keys are on.  slot_data
+            # usually lands after the first refresh, so mk flips 0 -> N once per
+            # session; drop the tile cache to force a full tab rebuild when it
+            # does (add_tab can only append, so the tab can't be slotted in
+            # after Overview any other way).
+            keys_visible = int(max_keys_on_keyrings) > 0
+            if getattr(self, "_scenarios_keys_visible", None) not in (None, keys_visible):
+                self._scenario_tile_widgets = {}
+            self._scenarios_keys_visible = keys_visible
+
             if not getattr(self, "_scenario_tile_widgets", None):
                 # First-time grid build.
                 self._scenarios_tabbar.clear_tabs()
@@ -618,6 +628,22 @@ class AoMManager(GameManager):
                     text_color=(0, 0, 0, 1),
                 )
                 self._scenarios_overview = ov_box
+
+                # --- Keys tab (only when scenario keys are enabled) ---
+                self._scenarios_keys_box = None
+                if keys_visible:
+                    k_scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, do_scroll_y=True)
+                    k_box    = BoxLayout(
+                        orientation="vertical", size_hint_y=None,
+                        spacing=dp(2), padding=(dp(8), dp(8), dp(8), dp(8)),
+                    )
+                    k_box.bind(minimum_height=k_box.setter("height"))
+                    k_scroll.add_widget(k_box)
+                    self._scenarios_tabbar.add_tab(
+                        "Keys", (0.85, 0.70, 0.30, 0.85), k_scroll,
+                        text_color=(0, 0, 0, 1),
+                    )
+                    self._scenarios_keys_box = k_box
 
                 # Group scenarios by campaign in enum order.
                 by_campaign: dict = {}
@@ -987,6 +1013,91 @@ class AoMManager(GameManager):
                     _pl.bind(size=_pl.setter("text_size"))
                     row.add_widget(_pl)
                     ov.add_widget(row)
+
+            # Populate Keys tab — scenario -> gate item, so a player can look up
+            # the exact item name to !hint for the scenario they want to play.
+            kb = getattr(self, "_scenarios_keys_box", None)
+            if kb is not None:
+                kb.clear_widgets()
+                gate_to_scenarios: dict = {}
+                for _sid, _gid in scenario_to_gate_id.items():
+                    gate_to_scenarios.setdefault(_gid, []).append(_sid)
+                all_gates  = sorted(gate_to_scenarios)
+                held_count = sum(1 for g in all_gates if g in held_gates)
+                noun = "Scenario Keys" if max_keys_on_keyrings == 1 else "Key Rings"
+
+                kb.add_widget(Label(
+                    text=f"[b]{noun}[/b]   {held_count}/{len(all_gates)} found",
+                    markup=True, halign="center", valign="middle",
+                    size_hint_y=None, height=dp(40), font_size=dp(20),
+                ))
+                _hint = Label(
+                    text="[color=909090]Type [b]!hint <item name>[/b] in the server chat "
+                         "to locate a key you are missing.[/color]",
+                    markup=True, halign="center", valign="middle",
+                    size_hint_y=None, height=dp(24), font_size=dp(12),
+                )
+                _hint.bind(size=_hint.setter("text_size"))
+                kb.add_widget(_hint)
+
+                # Example uses a gate that actually exists in this slot, so it
+                # stays copy-pasteable under both key modes.
+                _example = gate_display_names.get(
+                    all_gates[0], "Scenario Key Ring 2",
+                ) if all_gates else "Scenario Key Ring 2"
+                _ex_lbl = Label(
+                    text=f'[color=909090]"[b]!hint {_example}[/b]", for example[/color]',
+                    markup=True, halign="center", valign="middle",
+                    size_hint_y=None, height=dp(22), font_size=dp(12),
+                )
+                _ex_lbl.bind(size=_ex_lbl.setter("text_size"))
+                kb.add_widget(_ex_lbl)
+
+                current_campaign = None
+                for s_obj in aomScenarioData:
+                    gid = scenario_to_gate_id.get(s_obj.global_number)
+                    if gid is None:
+                        continue
+                    if s_obj.campaign.id in disabled_campaign_ids or s_obj.campaign.id == 7:
+                        continue
+                    if s_obj.campaign is not current_campaign:
+                        current_campaign = s_obj.campaign
+                        c_base = _CAMPAIGN_TILE_COLORS.get(current_campaign.name, (0.7, 0.7, 0.7))
+                        c_hex  = "{:02X}{:02X}{:02X}".format(
+                            int(c_base[0] * 255), int(c_base[1] * 255), int(c_base[2] * 255),
+                        )
+                        _ch = Label(
+                            text=f"[b][color={c_hex}]{current_campaign.campaign_name}[/color][/b]",
+                            markup=True, halign="left", valign="bottom",
+                            size_hint_y=None, height=dp(30), font_size=dp(15),
+                        )
+                        _ch.bind(size=_ch.setter("text_size"))
+                        kb.add_widget(_ch)
+
+                    held      = gid in held_gates
+                    gate_name = gate_display_names.get(gid, f"Gate {gid}")
+                    name_col  = "9FD79F" if held else "D0D0D0"
+                    gate_col  = "6FA86F" if held else "E8B44A"
+                    k_row = BoxLayout(
+                        orientation="horizontal", size_hint_y=None,
+                        height=dp(26), spacing=dp(8),
+                    )
+                    _kn = Label(
+                        text=f"[color={name_col}]{'[b]v[/b]' if held else '  '}  "
+                             f"{s_obj.display_name}[/color]",
+                        markup=True, halign="left", valign="middle",
+                        size_hint_x=0.55, shorten=True, shorten_from="right",
+                    )
+                    _kn.bind(size=_kn.setter("text_size"))
+                    _kg = Label(
+                        text=f"[color={gate_col}]{gate_name}[/color]",
+                        markup=True, halign="right", valign="middle",
+                        size_hint_x=0.45, shorten=True, shorten_from="left",
+                    )
+                    _kg.bind(size=_kg.setter("text_size"))
+                    k_row.add_widget(_kn)
+                    k_row.add_widget(_kg)
+                    kb.add_widget(k_row)
 
         Clock.schedule_once(_update)
 
@@ -2971,6 +3082,7 @@ class AoMManager(GameManager):
         logger.info("Age of Mythology: Retold client commands:")
         logger.info("  /status              - show connection info and Atlantis Key progress")
         logger.info("  /scenarios (/progress) - list beaten, in-progress, and untouched scenarios")
+        logger.info("  /keys (/keyrings)    - show which key ring unlocks which scenarios")
         # Build all custom tabs eagerly on startup so they always appear in the
         # nav bar.  add_client_tab must be called from the main Kivy thread
         # before the MDNavigationBar layout finalises; calling it mid-session
