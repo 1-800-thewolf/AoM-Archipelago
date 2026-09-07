@@ -1364,34 +1364,6 @@ class AoMCommandProcessor(ClientCommandProcessor):
 
 
 
-    def _cmd_goal(self) -> None:
-        """Report your goal to the server manually. Only needed if you beat the
-        final scenario and the client declined to report it automatically (it
-        refuses when it cannot confirm the win, so that replayed or recovered
-        state can never end a seed by accident). Reporting a goal cannot be
-        undone."""
-        ctx = self.ctx
-        from .GameClient import GOAL_VICTORY_LOCATION_ID
-        if not ctx.game_ctx.ap_slot:
-            self.output("Not connected — connect first, then run /goal.")
-            return
-        from ..items.Items import aomItemData
-        if aomItemData.VICTORY.id not in ctx.game_ctx.received_items:
-            self.output(
-                "You do not have the Victory item yet, so there is no goal to report. "
-                "Beat 'A Place in My Dreams' first."
-            )
-            return
-        has_check = (GOAL_VICTORY_LOCATION_ID in ctx.game_ctx.sent_checks
-                     or GOAL_VICTORY_LOCATION_ID in ctx.game_ctx.server_known_checks)
-        if not has_check:
-            self.output(
-                "Warning: the final scenario's Victory check was never sent, so this "
-                "goal cannot be verified. Reporting it anyway, as you asked."
-            )
-        ctx._report_goal_if_earned(forced=True)
-        self.output("Goal reported to the server.")
-
     def _cmd_purge_current_seed_data(self) -> None:
         """Start a fresh playthrough of the current seed+slot. Generates a new
         session UUID so received items, sent checks, shop purchases, and trap
@@ -2192,7 +2164,7 @@ class AoMContext(CommonContext):
             and loc_id not in self.game_ctx.server_known_checks
         }
 
-    def _report_goal_if_earned(self, forced: bool = False) -> bool:
+    def _report_goal_if_earned(self) -> bool:
         """Send CLIENT_GOAL only when the Victory item can be traced to the
         player actually winning FotT 32.
 
@@ -2205,9 +2177,8 @@ class AoMContext(CommonContext):
           * the running game echoed the goal check this session, or
           * the server already had the goal location checked at connect.
 
-        Anything else is refused and left to /goal, which passes forced=True.
-        Returns True if the goal was reported."""
-        if forced or self.game_ctx.live_victory_seen or self._goal_location_server_checked:
+        Anything else is refused.  Returns True if the goal was reported."""
+        if self.game_ctx.live_victory_seen or self._goal_location_server_checked:
             Utils.async_start(
                 self.send_msgs([{"cmd": "StatusUpdate", "status": ClientStatus.CLIENT_GOAL}])
             )
@@ -2216,7 +2187,7 @@ class AoMContext(CommonContext):
             "Archipelago: received the Victory item, but this client never saw you "
             "beat 'A Place in My Dreams' and the server has no record of that check. "
             "NOT reporting the goal -- doing so would end the seed. If you really did "
-            "just win, type /goal to report it."
+            "just win, disconnect and reconnect once the Victory check has been sent."
         )
         return False
 
