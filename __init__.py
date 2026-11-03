@@ -169,6 +169,8 @@ from .Options import (Random_Major_Gods, ForceDifferentGod, ExtraFinalMissionAge
     OptionalObjectivesAreLocations,
     ExcludeScenario30,
     GemsAsFiller,
+    LargestStartingHumanArmySize,
+    LargestStartingMythUnitArmySize,
     GemShop,
     WinsToOpenShop,
     MaxProgressionItemsInEachShop,
@@ -236,6 +238,8 @@ class aomWebWorld(WebWorld):
             HeroAbilities,
             LocalFillerFrequency,
             GemsAsFiller,
+            LargestStartingHumanArmySize,
+            LargestStartingMythUnitArmySize,
         ]),
     ] if OptionGroup is not None else []
 
@@ -1921,13 +1925,15 @@ class aomWorld(World):
                     f"Unhandled classification for {item.item_name}: {classification}"
                 )
 
-        # Myth-unit starting-army throttle.  Too many strong starting myth
-        # units gives the player a runaway opening army.  Cap Heroic-age
-        # myth starting-armys at 4 and Mythic-age at 2 (Classical and human
-        # starting-armys are uncapped — they're not strong enough to matter).
-        # Surplus items are dropped from the pool; the existing
-        # padding/sizing logic backfills the slots with infinite-filler items.
+        # Myth-unit starting-army throttle (largest_starting_myth_unit_army_size).
+        # Too many strong starting myth units gives the player a runaway
+        # opening army, so each age tier is capped separately.  Surplus items
+        # are dropped from the pool; the existing padding/sizing logic
+        # backfills the slots with infinite-filler items.  The human throttle
+        # runs after pool assembly (see largest_starting_human_army_size below).
         # Ages sourced from techtree.xml (which tech enables the proto unit).
+        # Every StartingArmy proto must land in one of the sets below; an
+        # unlisted proto silently counts as human combat.
         _HEROIC_MYTH_REINF_PROTOS: frozenset = frozenset({
             "BattleBoar", "Behemoth", "Hamadryad", "Roc",
             "BaiHu", "Oni", "Tzitzimitl",
@@ -1942,9 +1948,34 @@ class aomWorld(World):
             "Automaton", "Caladria", "QiLin", "Jorogumo",
             "Chaneque", "CentzonTotochtin",
         })
-        _MAX_HEROIC_MYTH_REINF  = 5
-        _MAX_MYTHIC_MYTH_REINF  = 3
-        _MAX_CLASSICAL_MYTH_REINF = 6
+        _ALL_MYTH_REINF_PROTOS = (_CLASSICAL_MYTH_REINF_PROTOS
+                                  | _HEROIC_MYTH_REINF_PROTOS
+                                  | _MYTHIC_MYTH_REINF_PROTOS)
+        # "Joins the Campaign"-style hero items: never throttled.
+        _HERO_REINF_PROTOS: frozenset = frozenset({
+            "Reginleif", "OdysseusSPC", "Kastor", "AjaxSPC", "ChironSPC",
+        })
+        _ECO_REINF_PROTOS: frozenset = frozenset({
+            "VillagerGreek", "VillagerAtlantean", "VillagerNorse", "Kuafu",
+            "Priest", "Oracle", "RelicMonkey",
+        })
+        # Myth level -> (Classical, Heroic, Mythic) item caps.  5 is the
+        # hand-tuned balance (14 of the 28 myth items); below it every tier
+        # shrinks with Mythic dropping out first, above it each tier climbs
+        # toward its full size; 10 (None) is uncapped.
+        _MYTH_TIER_CAPS = (
+            (0, 0, 0), (1, 1, 0), (2, 2, 1), (4, 3, 2), (5, 4, 2),
+            (6, 5, 3),
+            (7, 6, 4), (8, 7, 5), (8, 8, 6), (9, 9, 7),
+            None,
+        )
+        _myth_caps = _MYTH_TIER_CAPS[self.options.largest_starting_myth_unit_army_size.value]
+
+        def _reinf_proto(name: str) -> str | None:
+            _data = Items.NAME_TO_ITEM.get(name)
+            if _data is None or not isinstance(_data.type, Items.StartingArmy):
+                return None
+            return getattr(_data.type, "unit_name", "") or ""
 
         def _trim_myth_reinf(age_protos: frozenset, cap: int) -> None:
             """Walk useful_groups and filler_groups; collect (type_, name) for
@@ -1973,9 +2004,11 @@ class aomWorld(World):
                 f"{len(hits)} candidates (dropped {len(hits) - cap})."
             )
 
-        _trim_myth_reinf(_HEROIC_MYTH_REINF_PROTOS, _MAX_HEROIC_MYTH_REINF)
-        _trim_myth_reinf(_MYTHIC_MYTH_REINF_PROTOS, _MAX_MYTHIC_MYTH_REINF)
-        _trim_myth_reinf(_CLASSICAL_MYTH_REINF_PROTOS, _MAX_CLASSICAL_MYTH_REINF)
+        if _myth_caps is not None:
+            _classical_cap, _heroic_cap, _mythic_cap = _myth_caps
+            _trim_myth_reinf(_HEROIC_MYTH_REINF_PROTOS, _heroic_cap)
+            _trim_myth_reinf(_MYTHIC_MYTH_REINF_PROTOS, _mythic_cap)
+            _trim_myth_reinf(_CLASSICAL_MYTH_REINF_PROTOS, _classical_cap)
 
         # Progressive Wonder — 6 stackable copies, useful classification.
         # Each one the player owns unlocks one wonder-perk tier (see
@@ -2481,6 +2514,45 @@ class aomWorld(World):
                     else:
                         itempool.append(self.create_item(filler_name))
                 want_useful = not want_useful
+
+        # Human starting-army throttle (largest_starting_human_army_size): keep
+        # tenths of the human starting-army items this seed actually drew
+        # (itempool + Shop E reservations) and swap the rest for padding
+        # filler.  Runs after assembly because small seeds never draw the whole
+        # unique pool.  Economy units are drawn under a 20%..45% band of the
+        # kept count (natural share ~30%); both bounds round up, and the floor
+        # rises when combat units can't fill the rest.
+        _non_human_protos = _ALL_MYTH_REINF_PROTOS | _HERO_REINF_PROTOS
+        _eco_slots: list[tuple[str, int]] = []
+        _combat_slots: list[tuple[str, int]] = []
+        for _where, _key, _name in (
+            [("pool", i, it.name) for i, it in enumerate(itempool)]
+            + [("shop_e", lid, n) for lid, n in self.shop_e_forced_items.items()]
+        ):
+            _proto = _reinf_proto(_name)
+            if _proto is None or _proto in _non_human_protos:
+                continue
+            (_eco_slots if _proto in _ECO_REINF_PROTOS else _combat_slots).append((_where, _key))
+        _human_total = len(_eco_slots) + len(_combat_slots)
+        _human_keep = round(self.options.largest_starting_human_army_size.value * _human_total / 10)
+        if _human_keep < _human_total:
+            _eco_hi = min(len(_eco_slots), (_human_keep * 45 + 99) // 100)
+            _eco_lo = max(min(_eco_hi, (_human_keep * 20 + 99) // 100),
+                          _human_keep - len(_combat_slots))
+            _n_eco = self.random.randint(_eco_lo, max(_eco_lo, _eco_hi))
+            self.random.shuffle(_eco_slots)
+            self.random.shuffle(_combat_slots)
+            for _where, _key in _eco_slots[_n_eco:] + _combat_slots[_human_keep - _n_eco:]:
+                _pad = all_nonreinf_filler_inf[inf_idx % len(all_nonreinf_filler_inf)]
+                inf_idx += 1
+                if _where == "pool":
+                    itempool[_key] = self.create_item(_pad)
+                else:
+                    self.shop_e_forced_items[_key] = _pad
+            logger.info(
+                f"AoMR: human starting-army throttle — kept {_human_keep} of "
+                f"{_human_total} ({_n_eco} economy)."
+            )
 
         if len(itempool) != visible_location_count:
             raise ValueError(

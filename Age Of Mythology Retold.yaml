@@ -386,6 +386,35 @@ Age Of Mythology Retold:
     random-high: 0 # random value weighted towards higher values
     random-range-0-100: 0 # random value between 0 and 100
 
+  largest_starting_human_army_size:
+    # How many human starting-army items (Hoplites, Berserks, Villagers, Oracles, etc.) to shuffle into the item pool,
+    # on a scale from 0 (none) to 10 (every human starting-army item your campaigns allow).
+    # Your starting army can be smaller than this, never larger. Economy units keep roughly their usual share.
+    #
+    # You can define additional values between the minimum and maximum values.
+    # Minimum value is 0
+    # Maximum value is 10
+    8: 50
+    random: 0
+    random-low: 0 # random value weighted towards lower values
+    random-high: 0 # random value weighted towards higher values
+    random-range-0-10: 0 # random value between 0 and 10
+
+  largest_starting_myth_unit_army_size:
+    # How many myth-unit starting-army items (Cyclops, Trolls, Rocs, Colossi, etc.) to shuffle into the item pool,
+    # on a scale from 0 (none) to 10 (every myth-unit starting-army item).
+    # 5 is the hand-tuned balance: up to 6 Classical, 5 Heroic and 3 Mythic myth units. Lower values shrink every
+    # tier, dropping Mythic units first. Higher values loosen the tier caps until 10 adds every myth unit.
+    #
+    # You can define additional values between the minimum and maximum values.
+    # Minimum value is 0
+    # Maximum value is 10
+    4: 50
+    random: 0
+    random-low: 0 # random value weighted towards lower values
+    random-high: 0 # random value weighted towards higher values
+    random-range-0-10: 0 # random value between 0 and 10
+
   force_local_filler:
     # When enabled, all filler items are forced to stay in your own game (placed only at your own locations).
     # Useful if you prefer not to send filler to other players.

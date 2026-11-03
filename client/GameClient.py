@@ -1450,7 +1450,9 @@ def _warn_if_stale_trigger_xs(ctx: AoMGameContext, startup_count: int, build_sta
 
     advice = (
         "fully RESTART Age of Mythology (quit to desktop and relaunch) with the "
-        "AP client still connected, then start the scenario again."
+        "AP client still connected, then start the scenario again. If this "
+        "message comes back after a full restart, run /logs and send the file "
+        "it saves to the apworld maintainer."
     )
 
     if build_stamp:

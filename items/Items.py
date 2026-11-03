@@ -940,6 +940,10 @@ class aomItemData(enum.IntEnum):
     # -----------------------------------------------------------------------
     # StartingArmys — Filler
     # Each item spawns STARTING_ARMY_AMOUNT (2) units near the spawn point.
+    # Adding one?  Classify its proto in create_items (aom/__init__.py):
+    # _CLASSICAL/_HEROIC/_MYTHIC_MYTH_REINF_PROTOS, _ECO_REINF_PROTOS or
+    # _HERO_REINF_PROTOS.  An unlisted proto is throttled as human combat by
+    # largest_starting_human_army_size.
     # -----------------------------------------------------------------------
     STARTING_ARMY_ANUBITES        = 4000, "1 Anubite",                                 StartingArmy("Anubite",          1)
     STARTING_ARMY_HOPLITE         = 4001, f"{STARTING_ARMY_AMOUNT} Hoplites",          StartingArmy("Hoplite",          STARTING_ARMY_AMOUNT)

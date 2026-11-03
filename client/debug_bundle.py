@@ -1,8 +1,8 @@
 """One-click troubleshooting bundle -- the `/logs` command.
 
-A player who sees something strange runs one command and gets ONE zip on their
-desktop, with a README telling them to hand it to whoever maintains this
-apworld. Modeled on the FF1 PSP debug bundle; every section exists because the
+A player who sees something strange runs one command and gets ONE .logs file
+(a zip archive under another extension) on their desktop, with a README
+telling them to hand it to whoever maintains this apworld. Modeled on the FF1 PSP debug bundle; every section exists because the
 matching fact has had to be extracted by hand from playtest reports:
 
   * client log tails       -- every diagnosis so far started in the log
@@ -20,7 +20,19 @@ matching fact has had to be extracted by hand from playtest reports:
   * AI echo log            -- tail + freshness of MythRetoldAIOutputPlayer12.txt,
                               the only channel the game has back to the client;
                               silent checks are almost always this pipeline
-  * user.cfg               -- aiDebug / enableTriggerEcho present? Missing
+  * AoM game log           -- the game's own MythLog.txt (same temp/Logs folder):
+                              game version, enabled mods, every scenario file
+                              loaded. The game rewrites it on every launch, so
+                              it only covers the most recent launch
+  * Steam account folders  -- every entry in the AoMR base folder; per Steam-ID
+                              folder the XS build stamp, AP trigger files,
+                              user.cfg and Game/AI files
+  * AP mod version         -- the enabled mod's version vs MIN_MOD_VERSION; an
+                              outdated mod sends objectives but lacks newer
+                              triggers (relics), with no error anywhere
+  * stray AP scripts       -- copies in the game install / mods that shadow the
+                              user folder's (stale AP_XS_BUILD after relaunch)
+  * user.cfg              -- aiDebug / enableTriggerEcho present? Missing
                               lines kill ALL check detection with no error
   * progress               -- scenarios beaten, checks sent vs missing, items
                               received in order, shop purchases, gems, traps
@@ -54,6 +66,8 @@ import zipfile
 from pathlib import Path
 
 BUNDLE_PREFIX = "AoMR_debug"
+BUNDLE_EXT = ".logs"              # a zip archive; rename to .zip (or use 7-Zip) to unpack
+ACCOUNT_FILE_MAX = 2 << 20        # per Game/AI or trigger file copied from each account folder
 LOG_TAIL_BYTES = 3 << 20          # per client log file; whole file when smaller
 LOG_FILES_KEPT = 3                # current + 2 previous runs
 AI_LOG_TAIL_CHARS = 400_000       # decoded utf-16 tail of the AI echo log
@@ -75,19 +89,19 @@ _GOD_NAMES = {
     21: "Huitzilopochtli", 22: "Tezcatlipoca", 23: "Quetzalcoatl",
 }
 
-# The player-facing note that ships inside the zip. Deliberately generic: it
+# The player-facing note that ships inside the bundle. Deliberately generic: it
 # must still read correctly for whoever maintains this apworld in future.
 README_TEXT = """\
 Age of Mythology: Retold Archipelago -- debug bundle
 ====================================================
 
-This zip was made by the /logs command in the AoM: Retold client.
+This file was made by the /logs command in the AoM: Retold client.
 
 WHAT TO DO WITH IT
   Send this single file to the developer who maintains the AoM Retold apworld
   (post it wherever you report bugs for it -- the Archipelago Discord thread
   or channel for this game is the usual place). Say what you were doing when
-  the problem happened; that plus this zip is normally enough to diagnose it.
+  the problem happened; that plus this file is normally enough to diagnose it.
 
 WHAT IS IN IT
   report.txt                readable summary -- versions, game state, options
@@ -99,7 +113,12 @@ WHAT IS IN IT
                             scenario, scenario keys, shop config
   xs/*.xs                   the trigger/AI script files installed in your
                             AoM user folder, verbatim
+  accounts/<id>/            for EVERY Steam account folder on this PC: its
+                            Game/AI files and AP trigger files, verbatim
+  stray/                    AP script files found in the game's install
+                            folder or inside installed mods, verbatim
   ai_output_tail.txt        the game's AI echo log (how checks reach the client)
+  game_log/MythLog.txt      the game's own log for its most recent launch
   user.cfg                  your AoM config file (echo settings live here)
   cache/*.json              local progress cache: sent checks, shop, traps
   manifest.json             every fact above, machine-readable
@@ -241,7 +260,7 @@ def _errors_section(ctx):
     traceback, and burying it costs a round-trip with the player."""
     if _RING is None:
         return {"note": "breadcrumbs not installed (bundle built outside the "
-                        "client) -- see the log files in this zip"}
+                        "client) -- see the log files in this bundle"}
     out = []
     for line in _RING.errors:
         rows = line.splitlines()
@@ -518,6 +537,159 @@ def _xs_section(ctx):
     return rows
 
 
+def _xs_build_of(path):
+    """The AP_XS_BUILD stamp baked into a generated ap_ai_runtime.xs."""
+    m = re.search(r"AP_XS_BUILD:([0-9-]+)",
+                  Path(path).read_text(encoding="utf-8", errors="replace"))
+    return m.group(1) if m else "no stamp (pre-stamp client)"
+
+
+def _is_ap_script(name):
+    n = name.lower()
+    return n.endswith(".xs") and (n.startswith("ap_") or n in (
+        "archipelago.xs", "aom_state.xs"))
+
+
+def _ap_copies_in(root, limit=40):
+    """Every AP-named XS file anywhere under `root`, with its build stamp."""
+    found = []
+    for dirpath, _dirs, files in os.walk(root):
+        for fn in files:
+            if _is_ap_script(fn):
+                path = os.path.join(dirpath, fn)
+                row = _stat(path)
+                if fn.lower() == "ap_ai_runtime.xs":
+                    row["xs_build"] = _safe(_xs_build_of, path)
+                found.append(row)
+                if len(found) >= limit:
+                    return found
+    return found
+
+
+def _stray_copies_section(ctx):
+    """AP scripts OUTSIDE the user folder's trigger/ and Game/AI: the game
+    install's own folders and every installed mod.  The game can load a
+    same-named script from these instead of the copy the client installs --
+    the signature is an AI log reporting an old AP_XS_BUILD after a fresh
+    launch while every account folder holds the current one.  Also lists
+    each account's mods with their enabled/priority state."""
+    from .ApClient import _aomr_install_dirs
+    gc = _gc(ctx)
+    out = {"install_dirs": {}, "mods": {}}
+    for install in _aomr_install_dirs():
+        # Only where an install-dir user folder put files: elsewhere the game
+        # ships its own archipelago.xs (the Archipelago random map).
+        out["install_dirs"][str(install)] = (
+            _ap_copies_in(install / "game" / "ai") + _ap_copies_in(install / "trigger"))
+    if gc is None or not gc.user_folder:
+        return out
+    base = Path(gc.user_folder).parent
+    for acct in sorted(base.iterdir()):
+        if not (acct.is_dir() and acct.name.isdigit()):
+            continue
+        mods_dir = acct / "mods"
+        if not mods_dir.is_dir():
+            continue
+        status = {}
+        status_file = mods_dir / "myth-mod-status.json"
+        status_note = "ok"
+        try:
+            for mod in json.loads(status_file.read_text(
+                    encoding="utf-8", errors="replace")).get("Mods", []):
+                status[str(mod.get("Path", "")).strip("\\/").lower()] = {
+                    "title": mod.get("Title"),
+                    "enabled": mod.get("Enabled"),
+                    "priority": mod.get("Priority"),
+                    "last_update": _iso_time(int(mod["LastUpdate"]))
+                    if str(mod.get("LastUpdate", "")).isdigit() else None,
+                }
+        except Exception as e:
+            status_note = f"unreadable: {e!r}"
+        mods = {}
+        for kind in ("local", "subscribed"):
+            kind_dir = mods_dir / kind
+            if not kind_dir.is_dir():
+                continue
+            for mod in sorted(kind_dir.iterdir()):
+                key = f"{kind}\\{mod.name}"
+                row = {"mtime": _stat(mod).get("mtime"),
+                       "status": status.get(key.lower(), "not in myth-mod-status.json")}
+                if mod.is_dir():
+                    row["ap_scripts"] = _ap_copies_in(mod)
+                mods[key] = row
+        out["mods"][acct.name] = {"myth_mod_status": status_note, "mods": mods}
+    return out
+
+
+def _ap_mod_section(ctx):
+    """The enabled AP mod's version vs the apworld's minimum.  The scenarios
+    come from the mod, so an outdated copy sends objective checks but lacks
+    newer triggers (relics) -- answer that before anything else."""
+    gc = _gc(ctx)
+    if gc is None or not gc.user_folder:
+        return {"note": "no user folder"}
+    from .ApClient import MIN_MOD_VERSION, _find_ap_mods, _mod_version_problems
+    return {"min_version": MIN_MOD_VERSION,
+            "mods": _find_ap_mods(gc.user_folder),
+            "problems": _mod_version_problems(gc.user_folder)}
+
+
+def _stray_rows(stray):
+    """Every file row in a _stray_copies_section result."""
+    if not isinstance(stray, dict) or "error" in stray:
+        return []
+    rows = [r for rs in (stray.get("install_dirs") or {}).values() for r in rs]
+    for info in (stray.get("mods") or {}).values():
+        for row in (info.get("mods") or {}).values():
+            rows += row.get("ap_scripts") or []
+    return rows
+
+
+def _aom_folders_section(ctx):
+    """Everything in the AoMR base folder (one numbered folder per Steam
+    account that has run the game) and, per Steam-ID folder, the state of the
+    XS install there: the AP_XS_BUILD stamp in Game/AI/ap_ai_runtime.xs, the
+    AP trigger files, user.cfg, and every Game/AI file.  Matching the AI log's
+    stamp against these (and _stray_copies_section) says which copy the game
+    is actually reading.  Each folder's Game/AI and AP trigger files ship
+    under accounts/."""
+    gc = _gc(ctx)
+    if gc is None or not gc.user_folder:
+        return {"note": "no user folder"}
+    from .GameClient import resolve_ci
+    from .ApClient import _REQUIRED_CFG_LINES
+    user = Path(gc.user_folder)
+    base = user.parent
+    out = {"base": str(base), "entries": {}}
+    for child in sorted(base.iterdir()):
+        row = {"dir": child.is_dir()}
+        out["entries"][child.name] = row
+        if not (child.is_dir() and child.name.isdigit()):
+            continue
+        row["steam_id"] = True
+        row["client_folder"] = child.name.lower() == user.name.lower()
+        ai_dir = resolve_ci(child, "Game", "AI")
+        row["game_ai_files"] = (
+            {f.name: _stat(f) for f in sorted(ai_dir.iterdir()) if f.is_file()}
+            if ai_dir.is_dir() else "no Game/AI folder")
+        runtime = resolve_ci(ai_dir, "ap_ai_runtime.xs")
+        row["xs_build"] = (_xs_build_of(runtime) if runtime.is_file()
+                           else "no ap_ai_runtime.xs")
+        trig = resolve_ci(child, "trigger")
+        row["trigger_files"] = {
+            fn: _stat(resolve_ci(trig, fn))
+            for fn in ("ap_init.xs", "archipelago.xs", "aom_state.xs")}
+        cfg = resolve_ci(child, "config", "user.cfg")
+        if cfg.is_file():
+            lines = {l.strip() for l in
+                     cfg.read_text(errors="replace").splitlines()}
+            missing = [l for l in _REQUIRED_CFG_LINES if l not in lines]
+            row["user_cfg"] = "ok" if not missing else f"missing {missing}"
+        else:
+            row["user_cfg"] = "MISSING"
+    return out
+
+
 def _usercfg_section(ctx):
     """aiDebug / enableTriggerEcho in user.cfg. When either is missing the
     game writes no AI echo log and NO checks ever reach the client."""
@@ -605,6 +777,29 @@ def _ai_log_section(ctx):
     else:
         out["verdict"] = "log is fresh and the AP AI script has run"
     out["tail"] = text[-AI_LOG_TAIL_CHARS:]
+    return out
+
+
+def _game_log_section(ctx):
+    """The game's own MythLog.txt, next to the AI echo log. AoM rewrites it on
+    every launch, so it describes the most recent launch only: if AoM is
+    running when the bundle is built, that is the CURRENT launch (the client
+    auto-launches AoM on connect). The body ships as game_log/MythLog.txt."""
+    gc = _gc(ctx)
+    if gc is None or not gc.user_folder:
+        return {"note": "no user folder"}
+    from .GameClient import resolve_ci
+    path = resolve_ci(Path(gc.user_folder).parent, "temp", "Logs", "MythLog.txt")
+    out = _stat(path)
+    if "error" in out:
+        return out
+    text = _tail(path)
+    m = re.search(r"File 'MythLog\.txt' opened at (.+)", text)
+    out["opened_at"] = m.group(1).strip() if m else None
+    m = re.search(r"Version: (\S+ \(\d+\))", text)
+    out["game_version"] = m.group(1) if m else None
+    out["game_files_loaded"] = re.findall(r"Loading game file: (\S+)", text)[-10:]
+    out["tail"] = text
     return out
 
 
@@ -750,6 +945,17 @@ def _render_report(m):
         p(f"process          : {procs.get('verdict') or procs.get('note') or procs.get('error')}")
         p(f"instances        : AoM {procs.get('aom_instances')}, "
           f"client {procs.get('client_instances')}")
+    mod = m.get("ap_mod")
+    if isinstance(mod, dict) and "mods" in mod:
+        p(f"AP mod           : {'OK' if not mod['problems'] else 'PROBLEM'} "
+          f"(needs {mod['min_version']}+)")
+        for r in mod["mods"]:
+            p(f"  {'[enabled] ' if r['enabled'] else '[disabled]'} {r['title']}  "
+              f"version {r['version'] or 'unknown'} ({r['source']})  priority {r['priority']}")
+        for problem in mod["problems"]:
+            p(f"  ! {problem}")
+    elif isinstance(mod, dict):
+        p(f"AP mod           : {mod.get('note') or mod.get('error')}")
     cfg = m.get("user_cfg")
     if isinstance(cfg, dict):
         p(f"user.cfg         : {cfg.get('verdict') or cfg.get('note')}")
@@ -760,6 +966,74 @@ def _render_report(m):
             p(f"  tokens         : {ai['token_counts']}")
         if ai.get("last_xs_build_in_game"):
             p(f"  XS in game     : {ai['last_xs_build_in_game']}")
+    glog = m.get("game_log")
+    if isinstance(glog, dict) and "opened_at" in glog:
+        running = isinstance(procs, dict) and bool(procs.get("aom_instances"))
+        p(f"AoM game log     : MythLog.txt opened {glog.get('opened_at')}, last "
+          f"written {glog.get('mtime')} -- covers "
+          + ("the CURRENT launch (AoM is running); an earlier launch is not in it"
+             if running else "the most recent launch"))
+        p(f"  game version   : {glog.get('game_version')}")
+        p(f"  files loaded   : {', '.join(glog.get('game_files_loaded') or []) or 'none'}"
+          " (oldest first)")
+    elif isinstance(glog, dict):
+        p(f"AoM game log     : {glog.get('note') or glog.get('error')}")
+    p()
+    p("-- AoM user folders (one per Steam account) " + "-" * 16)
+    folders = m.get("aom_folders")
+    if isinstance(folders, dict) and "entries" in folders:
+        p(f"base             : {folders.get('base')}")
+        accounts = {n: r for n, r in folders["entries"].items()
+                    if r.get("steam_id")}
+        p(f"steam accounts   : {len(accounts)}")
+        game_build = ""
+        if isinstance(ai, dict):
+            game_build = str(ai.get("last_xs_build_in_game") or "")
+        if game_build.startswith("AP_XS_BUILD:"):
+            game_build = game_build.split(":", 1)[1]
+            hits = [n for n, r in accounts.items()
+                    if r.get("xs_build") == game_build]
+            hits += [r["path"] for r in _stray_rows(m.get("stray_copies"))
+                     if r.get("xs_build") == game_build]
+            p(f"game is running  : build {game_build} -> "
+              + (f"found in {', '.join(hits)}" if hits else
+                 "found NOWHERE on disk (game launched before the client "
+                 "connected, or reads a location this bundle does not scan)"))
+        for name, row in folders["entries"].items():
+            if not row.get("steam_id"):
+                p(f"  {name}" + ("" if row.get("dir") else " (file)"))
+                continue
+            state = (row.get("trigger_files") or {}).get("aom_state.xs") or {}
+            p(f"  {name}  {'[client]' if row.get('client_folder') else '        '}"
+              f"  build {row.get('xs_build')}  user.cfg {row.get('user_cfg')}  "
+              f"aom_state {state.get('mtime') or 'MISSING'}")
+    elif isinstance(folders, dict):
+        p(folders.get("note") or folders.get("error"))
+    p()
+    p("-- AP scripts outside the user folder (install, mods) " + "-" * 6)
+    stray = m.get("stray_copies")
+    if isinstance(stray, dict) and "error" not in stray:
+        installs = stray.get("install_dirs") or {}
+        if not installs:
+            p("install dir      : not found in any Steam library")
+        for install, rows in installs.items():
+            p(f"install dir      : {install}")
+            for r in rows:
+                p(f"  STRAY {r['path']}  build {r.get('xs_build', '-')}  "
+                  f"({r.get('mtime')})")
+        for acct, info in (stray.get("mods") or {}).items():
+            p(f"mods of {acct} (myth-mod-status.json {info.get('myth_mod_status')}):")
+            for key, row in (info.get("mods") or {}).items():
+                st = row.get("status")
+                st = (f"enabled={st.get('enabled')} priority={st.get('priority')} "
+                      f"updated {st.get('last_update')}"
+                      if isinstance(st, dict) else st)
+                p(f"  {key}  [{st}]")
+                for r in row.get("ap_scripts") or []:
+                    p(f"    {os.path.basename(r['path'])}  build "
+                      f"{r.get('xs_build', '-')}  ({r.get('mtime')})")
+    elif isinstance(stray, dict):
+        p(stray.get("error"))
     p()
     p("-- installed XS files " + "-" * 38)
     xs = m.get("xs_files")
@@ -830,7 +1104,7 @@ def _render_report(m):
             p(f"  other sessions on disk: {len(extra)} (see manifest.json)")
     p()
     p("Full detail: manifest.json, ap_state.json, options_as_generated.json, "
-      "the xs/ folder and the client logs in this zip.")
+      "the xs/ and accounts/ folders and the client logs in this bundle.")
     return w.getvalue()
 
 
@@ -881,8 +1155,9 @@ def _yaml_files():
 
 
 def build_bundle(ctx=None, out_dir=None):
-    """Write the zip and return its path. Never raises past the disk write: a
-    collector that blows up lands in the bundle as an error section instead."""
+    """Write the bundle (a zip, named *.logs) and return its path. Never raises
+    past the disk write: a collector that blows up lands in the bundle as an
+    error section instead."""
     secrets = _redactions(ctx)
     gc = _gc(ctx)
     manifest = {
@@ -895,23 +1170,41 @@ def build_bundle(ctx=None, out_dir=None):
         "progress": _safe(_progress_section, ctx),
         "xs_files": _safe(_xs_section, ctx),
         "user_cfg": _safe(_usercfg_section, ctx),
+        "aom_folders": _safe(_aom_folders_section, ctx),
+        "stray_copies": _safe(_stray_copies_section, ctx),
+        "ap_mod": _safe(_ap_mod_section, ctx),
         "ai_log": _safe(_ai_log_section, ctx),
+        "game_log": _safe(_game_log_section, ctx),
         "cache": _safe(_cache_section, ctx),
         "processes": _safe(_process_section, ctx),
     }
     # The AI log body ships as its own member; the manifest keeps the metadata.
     _ai = manifest["ai_log"]
     ai_tail = _ai.pop("tail", None) if isinstance(_ai, dict) else None
+    _gl = manifest["game_log"]
+    game_log = _gl.pop("tail", None) if isinstance(_gl, dict) else None
     ap = manifest["archipelago"]
     slot = str(ap.get("slot") or "noslot")
     seed = str(ap.get("seed_name") or "noseed")[:20]
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     safe = lambda s: "".join(c if c.isalnum() or c in "-_" else "_" for c in s)
     dest = os.path.join(out_dir or _out_dir(),
-                        f"{BUNDLE_PREFIX}_{safe(slot)}_{safe(seed)}_{stamp}.zip")
+                        f"{BUNDLE_PREFIX}_{safe(slot)}_{safe(seed)}_{stamp}{BUNDLE_EXT}")
 
     def text(zf, name, body):
         zf.writestr(name, _scrub(body, secrets))
+
+    def copy(zf, member, path):
+        try:
+            size = os.path.getsize(path)
+            if size > ACCOUNT_FILE_MAX:
+                text(zf, member + ".SKIPPED.txt",
+                     f"{size} bytes, over the {ACCOUNT_FILE_MAX} byte cap")
+                return
+            text(zf, member, open(path, encoding="utf-8",
+                                  errors="replace").read())
+        except Exception as e:
+            text(zf, member + ".ERROR.txt", repr(e))
 
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
         text(zf, "READ_ME_FIRST.txt", README_TEXT)
@@ -924,6 +1217,8 @@ def build_bundle(ctx=None, out_dir=None):
             manifest["options"], indent=2, default=str))
         if ai_tail:
             text(zf, "ai_output_tail.txt", ai_tail)
+        if game_log:
+            text(zf, "game_log/MythLog.txt", game_log)
         if _RING is not None:
             text(zf, "breadcrumbs.log", "\n".join(_RING.buf))
         xs = manifest["xs_files"]
@@ -937,6 +1232,24 @@ def build_bundle(ctx=None, out_dir=None):
                                   errors="replace").read())
                     except Exception as e:
                         text(zf, f"xs/{name}.ERROR.txt", repr(e))
+        folders = manifest["aom_folders"]
+        for name, row in ((folders or {}).get("entries") or {}).items():
+            if not row.get("steam_id"):
+                continue
+            ai_files = row.get("game_ai_files")
+            files = [("game_ai", r["path"]) for r in ai_files.values()
+                     ] if isinstance(ai_files, dict) else []
+            files += [("trigger", r["path"])
+                      for r in (row.get("trigger_files") or {}).values()
+                      if "error" not in r]
+            files.append(("", os.path.join(
+                folders["base"], name, "mods", "myth-mod-status.json")))
+            for sub, path in files:
+                if os.path.isfile(path):
+                    copy(zf, "/".join(filter(None, (
+                        "accounts", name, sub, os.path.basename(path)))), path)
+        for n, r in enumerate(_stray_rows(manifest["stray_copies"])):
+            copy(zf, f"stray/{n}_{os.path.basename(r['path'])}", r["path"])
         if gc is not None and gc.user_folder:
             try:
                 from .GameClient import resolve_ci
@@ -978,7 +1291,7 @@ def _safe_render(manifest):
 
 
 def reveal(path):
-    """Open the containing folder with the zip selected. Best-effort: returns
+    """Open the containing folder with the bundle selected. Best-effort: returns
     True if a file manager was launched."""
     try:
         if os.name == "nt":

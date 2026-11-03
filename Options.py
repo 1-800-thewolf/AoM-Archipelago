@@ -468,6 +468,28 @@ Has no effect when the Gem Shop is disabled."""
     default = 0
 
 
+class LargestStartingHumanArmySize(Range):
+    """How many human starting-army items (Hoplites, Berserks, Villagers, Oracles, etc.) to shuffle into the item pool,
+on a scale from 0 (none) to 10 (every human starting-army item your campaigns allow).
+"""
+    internal_name = "largest_starting_human_army_size"
+    display_name  = "Largest Starting Human Army Size"
+    range_start   = 0
+    range_end     = 10
+    default       = 8
+
+
+class LargestStartingMythUnitArmySize(Range):
+    """How many myth-unit starting-army items (Cyclops, Trolls, Rocs, etc.) to shuffle into the item pool,
+on a scale from 0 (none) to 10 (every myth-unit starting-army item).
+"""
+    internal_name = "largest_starting_myth_unit_army_size"
+    display_name  = "Largest Starting Myth Unit Army Size"
+    range_start   = 0
+    range_end     = 10
+    default       = 4
+
+
 @dataclass
 class AomOptions(PerGameCommonOptions):
     """All options for the Age of Mythology Retold Archipelago world."""
@@ -486,6 +508,8 @@ class AomOptions(PerGameCommonOptions):
     optional_objectives_are_locations:  OptionalObjectivesAreLocations
     exclude_scenario_30:                ExcludeScenario30
     gems_as_filler:                     GemsAsFiller
+    largest_starting_human_army_size:   LargestStartingHumanArmySize
+    largest_starting_myth_unit_army_size: LargestStartingMythUnitArmySize
     max_keys_on_keyrings:               MaxKeysOnKeyrings
     starting_scenarios:                 StartingScenarios
     final_scenarios:                    FinalScenarios

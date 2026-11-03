@@ -233,6 +233,8 @@ def _looks_like_aomr_folder(folder: str) -> bool:
         return False
     if p.name.lower() == "temp":
         return False
+    if _is_aomr_install_dir(folder):
+        return False
     return any((p / d).is_dir() for d in _AOMR_MARKER_DIRS)
 
 
@@ -247,6 +249,17 @@ _AOMR_GAMES_SUBPATH = ("Games", "Age of Mythology Retold")
 # Under Proton on Linux the Windows exe name is still what shows up in the
 # process table, so the same name works for pgrep.
 _AOMR_EXE_NAME = "AoMRT_s.exe"
+
+
+def _is_aomr_install_dir(folder: str) -> bool:
+    """True if `folder` is the game's install directory or sits inside it.
+    The install dir has its own `game\\config`, `game\\data` etc., so it passes
+    the marker-dir test, but the game never reads triggers or user.cfg from
+    there — files installed to it are silently ignored."""
+    if not folder:
+        return False
+    p = Path(folder)
+    return any((d / _AOMR_EXE_NAME).is_file() for d in (p, *p.parents))
 
 
 def _is_windows() -> bool:
@@ -333,6 +346,179 @@ def _parse_steam_library_paths(steam_root: Path) -> list:
     return paths
 
 
+def _steam_roots() -> list:
+    """Candidate Steam install roots for this OS (existing or not)."""
+    if _is_windows():
+        roots: list = []
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                roots.append(Path(winreg.QueryValueEx(key, "SteamPath")[0]))
+        except OSError:
+            pass
+        roots.append(Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Steam")
+        return roots
+    home = Path(os.path.expanduser("~"))
+    return [
+        home / ".steam" / "steam",
+        home / ".local" / "share" / "Steam",
+        home / ".steam" / "root",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / ".steam" / "steam",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+    ]
+
+
+def _steam_library_roots() -> list:
+    """Every Steam root plus every library listed in its libraryfolders.vdf."""
+    libraries: list = []
+    for root in _steam_roots():
+        for lib in [root, *_parse_steam_library_paths(root)]:
+            if lib not in libraries:
+                libraries.append(lib)
+    return libraries
+
+
+def _aomr_install_dirs() -> list:
+    """Every AoMR install directory found in the local Steam libraries."""
+    found: list = []
+    for lib in _steam_library_roots():
+        d = lib / "steamapps" / "common" / "Age of Mythology Retold"
+        if (d / _AOMR_EXE_NAME).is_file() and d not in found:
+            found.append(d)
+    return found
+
+
+# AP AI scripts the client generates.  The scenario's Player 12 AI is loaded
+# by filename, and the install dir's game/ai is the game's own AI folder.
+_AP_AI_FILENAMES = ("ap_ai_init.xs", "ap_ai_runtime.xs")
+
+
+def _stale_install_ai_files() -> list:
+    """AP AI scripts sitting in the game install's game/ai folder.
+
+    Clients from before `_is_aomr_install_dir` existed accepted the install
+    dir as the user folder and wrote `Game/AI/ap_ai_*.xs` there, which is the
+    game's own base AI folder.  A player whose saved folder was later fixed
+    kept a copy there that the game loaded instead of the user folder's: the
+    AI log reported the same old AP_XS_BUILD on every fresh launch.  The
+    client never writes there now, and the game ships no file by these
+    names, so any copy is stale."""
+    return [
+        path
+        for install in _aomr_install_dirs()
+        for path in (resolve_ci(install, "game", "ai", fn) for fn in _AP_AI_FILENAMES)
+        if path.is_file()
+    ]
+
+
+def _remove_ap_ai_from_install_dirs() -> list:
+    """Delete every `_stale_install_ai_files` path; returns those that could
+    not be deleted.  Runs on every connect, before the game is launched."""
+    left = []
+    for path in _stale_install_ai_files():
+        try:
+            path.unlink()
+            logger.info(f"Removed a stale {path.name} from the game's install folder: {path}")
+        except OSError as e:
+            logger.warning(f"Could not remove a stale {path.name} from the game's install folder ({e}): {path}")
+            left.append(path)
+    if left:
+        logger.warning(
+            "Old Archipelago AI scripts in the game's install folder are blocking "
+            "this session's scripts. Run /fix_aom_folder to remove them "
+            "(Windows may ask for permission), then restart Age of Mythology."
+        )
+    return left
+
+
+def _delete_as_admin(paths: list) -> bool:
+    """Windows: delete `paths` from an elevated cmd.exe, which shows the UAC
+    prompt.  Returns True if the prompt was accepted and the command started;
+    the delete itself finishes asynchronously."""
+    import ctypes
+    args = "/c del /f /q " + " ".join(f'"{p}"' for p in paths)
+    return ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", args, None, 0) > 32
+
+
+# Oldest AoM mod version this apworld works with.  The scenarios (and so every
+# objective / relic trigger) come from the mod, not the apworld: an outdated
+# mod still sends objective checks but silently lacks newer triggers (a 0.4.0
+# copy had no relicsanity triggers at all).  Bump when the apworld starts
+# relying on triggers added in a newer mod release.
+MIN_MOD_VERSION = "1.3"
+# Marker shipped inside the mod (relative to the mod folder) holding its version.
+MOD_VERSION_FILE = ("game", "ap_mod_version.txt")
+
+
+def _version_tuple(text: str) -> tuple:
+    return tuple(int(part) for part in text.split("."))
+
+
+def _find_ap_mods(user_folder: str) -> list:
+    """Every mod in `myth-mod-status.json` that carries the AP scenarios, with
+    its version and whether it is new enough.  Version comes from the mod's
+    MOD_VERSION_FILE, else the "Current version: X" line of its mod.io
+    description (copies published before the marker existed).  Each row:
+    title, path, enabled, priority, version ("" if unknown), source, ok
+    (True / False / None when the version is unknown)."""
+    import re
+    mods_dir = resolve_ci(user_folder, "mods")
+    try:
+        entries = json.loads(resolve_ci(mods_dir, "myth-mod-status.json")
+                             .read_text(encoding="utf-8", errors="replace")).get("Mods", [])
+    except (OSError, ValueError):
+        return []
+    found = []
+    for mod in entries:
+        folder = resolve_ci(mods_dir, *str(mod.get("Path", "")).replace("\\", "/").strip("/").split("/"))
+        if not (resolve_ci(folder, "game", "campaign", "fott_ap").is_dir()
+                or "archipelago" in str(mod.get("Title", "")).lower()):
+            continue
+        version, source = "", "unknown"
+        marker = resolve_ci(folder, *MOD_VERSION_FILE)
+        try:
+            version, source = marker.read_text(encoding="utf-8").strip(), "marker file"
+        except OSError:
+            m = re.search(r"Current version:\W*(\d+(?:\.\d+)+)", str(mod.get("Description", "")))
+            if m:
+                version, source = m.group(1), "mod description"
+        try:
+            ok = _version_tuple(version) >= _version_tuple(MIN_MOD_VERSION) if version else None
+        except ValueError:
+            ok = None
+        found.append({
+            "title": mod.get("Title"), "path": str(folder), "enabled": bool(mod.get("Enabled")),
+            "priority": mod.get("Priority"), "version": version, "source": source, "ok": ok,
+        })
+    return found
+
+
+def _mod_version_problems(user_folder: str) -> list:
+    """Player-facing warnings for the enabled AP mod(s) in `user_folder`;
+    empty when exactly one up-to-date AP mod is enabled."""
+    enabled = [m for m in _find_ap_mods(user_folder) if m["enabled"]]
+    fix = ("In Age of Mythology open Mods, uninstall the Archipelago Randomizer mod, "
+           "install it again, then restart the game.")
+    if not enabled:
+        return ["No Archipelago Randomizer mod is enabled in Age of Mythology, so no "
+                "scenario can send checks. Install and enable it from the in-game Mods menu."]
+    problems = []
+    if len(enabled) > 1:
+        problems.append("More than one Archipelago Randomizer mod is enabled: "
+                        + ", ".join(f"{m['title']} ({m['version'] or 'unknown version'})" for m in enabled)
+                        + ". Disable all but the newest in the in-game Mods menu.")
+    for m in enabled:
+        if m["ok"] is False:
+            problems.append(f"Your Archipelago Randomizer mod is OUT OF DATE (version {m['version']}, "
+                            f"this apworld needs {MIN_MOD_VERSION} or newer). Checks such as relics "
+                            f"will not send. {fix}")
+        elif m["ok"] is None:
+            problems.append(f"Could not tell which version of the Archipelago Randomizer mod is "
+                            f"installed ({m['title']}). If some checks never send, it is probably "
+                            f"out of date. {fix}")
+    return problems
+
+
 def _aomr_base_dirs() -> list:
     """Candidate base directories AoMR creates per-Steam-ID user folders under.
 
@@ -351,24 +537,11 @@ def _aomr_base_dirs() -> list:
     env_prefix = os.environ.get("STEAM_COMPAT_DATA_PATH")
     if env_prefix:
         prefixes.append(Path(env_prefix))
-    # Common Steam install roots; the appid-scoped compatdata prefix sits under
-    # each one's steamapps/compatdata.
-    steam_roots = [
-        home / ".steam" / "steam",
-        home / ".local" / "share" / "Steam",
-        home / ".steam" / "root",
-        home / ".var" / "app" / "com.valvesoftware.Steam" / ".steam" / "steam",
-        home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
-    ]
     # Steam Deck / multi-library installs: the game (and therefore its
     # compatdata prefix) may live in a library on the SD card or any extra
     # drive. Discover every library path from libraryfolders.vdf under the
     # known roots, plus common Deck SD-card mount points as a fallback.
-    library_roots = list(steam_roots)
-    for root in steam_roots:
-        for lib in _parse_steam_library_paths(root):
-            if lib not in library_roots:
-                library_roots.append(lib)
+    library_roots = _steam_library_roots()
     # /run/media/<user>/<label> (Deck) and /run/media/<label> (KDE) SD-card /
     # external-drive mounts that may not be listed in libraryfolders.vdf.
     media_bases = [Path("/run/media")]
@@ -1440,7 +1613,10 @@ class AoMCommandProcessor(ClientCommandProcessor):
         (for example, the Steam install folder instead of the AoMR user folder).
         The correct folder is typically here:
         C:\\Users\\[YourName]\\Games\\Age of Mythology Retold\\[SteamID]
+        Also removes old Archipelago files a wrongly picked folder left in the
+        game's install folder.
         """
+        self._repair_install_ai_files()
         try:
             config_path = Utils.user_path(AOMR_CONFIG_FILE)
             if os.path.exists(config_path):
@@ -1464,9 +1640,40 @@ class AoMCommandProcessor(ClientCommandProcessor):
         self.output(f"Saved new AoMR user folder: {folder}")
         self.output("Reconnect (or restart the client) to apply the new folder.")
 
+    def _repair_install_ai_files(self) -> None:
+        """Part of /fix_aom_folder: remove AP AI scripts an old client left in
+        the game install's game/ai (see `_stale_install_ai_files`), asking
+        Windows for permission if a plain delete is refused.  Silent when
+        there is nothing to do."""
+        if not _stale_install_ai_files():
+            return
+        left = _remove_ap_ai_from_install_dirs()
+        done = ("Removed old Archipelago files from the game's install folder. "
+                "Restart Age of Mythology before starting a scenario.")
+        if not left:
+            self.output(done)
+            return
+        if not _is_windows() or not _delete_as_admin(left):
+            self.output("Could not remove these old files from the game's install folder "
+                        "(permission was refused):")
+            for path in left:
+                self.output(f"  {path}")
+            return
+        self.output("Waiting for Windows to finish removing old files from the game's install folder…")
+
+        async def confirm():
+            for _ in range(20):
+                await asyncio.sleep(0.5)
+                if not any(p.is_file() for p in left):
+                    self.output(done)
+                    return
+            self.output("The old files are still there. Run /fix_aom_folder again, "
+                        "or run /logs and send the file to the apworld maintainer.")
+
+        Utils.async_start(confirm())
 
     def _cmd_logs(self) -> None:
-        """Save one zip on your Desktop with everything needed to troubleshoot:
+        """Save one .logs file on your Desktop with everything needed to troubleshoot:
         client logs, seed options (gods, keys, shop), installed XS files, the
         AI echo log, local progress and process state. Send that file to
         whoever maintains this apworld when you report a bug."""
@@ -1512,6 +1719,10 @@ class AoMCommandProcessor(ClientCommandProcessor):
     def _cmd_aom_logs(self) -> None:
         # Legacy alias for /logs. No docstring: CommandProcessor only lists
         # commands that have one, so this stays out of /help.
+        self._cmd_logs()
+
+    def _cmd_log(self) -> None:
+        """Alias for /logs."""
         self._cmd_logs()
 
     def _cmd_gods(self) -> None:
@@ -1853,7 +2064,11 @@ class AoMContext(CommonContext):
             # Wrong pick — guide the player.  If they selected the parent
             # folder, point them at the Steam-ID subfolder inside it.
             children = _scan_aomr_user_folders(Path(folder))
-            if children:
+            if _is_aomr_install_dir(folder):
+                hint = ("\n\nThat is the game's install folder. The user "
+                        "folder is a different place, usually:\n\n"
+                        f"{_aomr_example_path()}")
+            elif children:
                 hint = ("\n\nThat looks like the parent folder. Open it and "
                         "select the subfolder named with your Steam ID:\n\n"
                         f"{children[0]}")
@@ -2074,6 +2289,9 @@ class AoMContext(CommonContext):
         _install_trigger_files(self.game_ctx.user_folder)
         # Ensure user.cfg has the required lines for AI echo to function
         _ensure_user_cfg(self.game_ctx.user_folder)
+        _remove_ap_ai_from_install_dirs()
+        for problem in _mod_version_problems(self.game_ctx.user_folder):
+            logger.warning(f"Archipelago: {problem}")
         mods_local = _resolve_mods_local_dir(self.game_ctx.user_folder)
         generate_ap_ai_xs(self.game_ctx, mods_local)
         from .GameClient import write_aom_state
@@ -2476,6 +2694,9 @@ def main(
     # Resolve the AoMR user folder before starting the async loop.
     # Order: saved value -> auto-detect (confirmed) -> manual folder picker.
     user_folder = _load_user_folder()
+    if _is_aomr_install_dir(user_folder):
+        # Saved by an older client that accepted the install dir; re-detect.
+        user_folder = ""
     if not user_folder:
         detected = _autodetect_user_folders()
         if len(detected) == 1 and _confirm_detected_folder(detected[0]):
