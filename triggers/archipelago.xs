@@ -56,13 +56,15 @@
 //                           APDisableAll<Civ>, APApply<Civ>MinorGods, and
 //                           dispatch hooks in APApplyAgeUnlocks /
 //                           APSetPlayerCiv.
-//   * NEW ITEM EFFECT     : Add a branch in APApplyItems where it switches
+//   * NEW ITEM EFFECT     : Add a branch in APApplyItemEffects where it switches
 //                           on the item id (search for cTRAP_*, cSTARTING_ARMY_*,
 //                           etc. for examples).  Define handler functions
-//                           above the rule.
+//                           above the rule.  Then decide in APLiveApplyItem
+//                           whether it applies mid-mission.
 //   * NEW TRAP            : 1) Add cAPTrap<Name> const matching the Python
 //                           `Trap.trap_type`.  2) Add a god-power dispatch
 //                           branch in APTrapTimer / ap_ai_runtime.xs.
+//                           3) Map its item id in APTrapTypeForItem.
 //
 // CONVENTIONS
 // -----------
@@ -191,6 +193,24 @@ extern int gAPWonderTier  = 0;
 // are currently playing.  While false, APEnforceTitanLock keeps the
 // SecretsOfTheTitans tech disabled so no Titan can be summoned.
 extern bool gAPHasTitanForCiv = false;
+// The current civ's age-unlock item and retired Titan item, set by
+// APComputeTitanUnlock; APLiveApplyItem uses them to sort out other civs' items.
+int gAPCivAgeItem   = -1;
+int gAPCivTitanItem = -1;
+
+// Item display names by item id, filled by APInitItems; an older aom_state.xs
+// leaves it empty and the mailbox notice falls back to a count.
+extern string[] gAPItemNames = default;
+// Item quality colours ("r,g,b") by item id, filled by APInitItems.
+extern string[] gAPItemColors = default;
+// Player names by slot number, for "Received X from Y"; filled by APInitItems.
+extern string[] gAPPlayerNames = default;
+// What each location holds ("Sent X to Y"), filled by APInitItems from the
+// client's scouts; empty until they arrive or in an older aom_state.xs.
+extern int[] gAPSentIds = default;
+extern string[] gAPSentTexts = default;
+// Item id per location when it holds one of our own items, else -1.
+extern int[] gAPSentOwnItems = default;
 
 include "aom_state.xs";
 
@@ -273,6 +293,8 @@ const int cKASTOR_JOINS                  = 4035;
 const int cAJAX_AMANRA_DREAMS           = 4036;
 const int cCHIRON_DIDNT_DIE             = 4053;
 const int cPROGRESSIVE_WONDER           = 5104;
+const int cPROGRESSIVE_SHOP_INFO        = 9997;
+const int cGEM                          = 9998;
 
 // Per-civ Unlock Titan Age items (Items.py IDs 1100-1106).
 const int cGREEK_TITAN_UNLOCK           = 1100;
@@ -1229,6 +1251,36 @@ void APReadRandomGod()
 // APAnnounceGod â€" pops the "Now playing as: <God>" toast at scenario start.
 // Only runs when random_major_gods is on (the vanilla god is implicit
 // otherwise).  Caller: APApplyItems.
+// Internal name of the major god being played, as used in its tech names
+// (ClassicalAgeZeus, HeroicAgeIsis, ...).
+string APMajorGodName()
+{
+    if (gAPMajorGod == cAPMajorZeus)     { return ("Zeus"); }
+    if (gAPMajorGod == cAPMajorPoseidon) { return ("Poseidon"); }
+    if (gAPMajorGod == cAPMajorHades)    { return ("Hades"); }
+    if (gAPMajorGod == cAPMajorIsis)     { return ("Isis"); }
+    if (gAPMajorGod == cAPMajorRa)       { return ("Ra"); }
+    if (gAPMajorGod == cAPMajorSet)      { return ("Set"); }
+    if (gAPMajorGod == cAPMajorOdin)     { return ("Odin"); }
+    if (gAPMajorGod == cAPMajorThor)     { return ("Thor"); }
+    if (gAPMajorGod == cAPMajorLoki)     { return ("Loki"); }
+    if (gAPMajorGod == cAPMajorKronos)   { return ("Kronos"); }
+    if (gAPMajorGod == cAPMajorOranos)   { return ("Oranos"); }
+    if (gAPMajorGod == cAPMajorGaia)     { return ("Gaia"); }
+    if (gAPMajorGod == cAPMajorDemeter)  { return ("Demeter"); }
+    if (gAPMajorGod == cAPMajorFreyr)    { return ("Freyr"); }
+    if (gAPMajorGod == cAPMajorNuwa)     { return ("Nuwa"); }
+    if (gAPMajorGod == cAPMajorFuxi)     { return ("Fuxi"); }
+    if (gAPMajorGod == cAPMajorShennong) { return ("Shennong"); }
+    if (gAPMajorGod == cAPMajorAmaterasu) { return ("Amaterasu"); }
+    if (gAPMajorGod == cAPMajorTsukuyomi) { return ("Tsukuyomi"); }
+    if (gAPMajorGod == cAPMajorSusanoo)   { return ("Susanoo"); }
+    if (gAPMajorGod == cAPMajorHuitzilopochtli) { return ("Huitzilopochtli"); }
+    if (gAPMajorGod == cAPMajorTezcatlipoca)    { return ("Tezcatlipoca"); }
+    if (gAPMajorGod == cAPMajorQuetzalcoatl)    { return ("Quetzalcoatl"); }
+    return ("");
+}
+
 void APAnnounceGod()
 {
     if (gAPRandomMajorGods == false) { return; }
@@ -2043,6 +2095,16 @@ string APGetCheckText(int id = 0)
     return "Unknown Location";
 }
 
+// Item probes are sounds too and a new one cuts the gong short, so the
+// mailbox waits until this time (ms) before its next probe.
+int gAPGongQuietUntil = 0;
+
+void APPlayGong()
+{
+    trSoundPlayFN("campaign\fott\cinematics\fott07\clearedcity.wav");
+    gAPGongQuietUntil = xsGetTimeMS() + 4000;
+}
+
 // APCheckLocation â€" public helper called from individual scenario triggers
 // (e.g. relic-garrisoned, objective-completed).  Pushes the location id
 // onto the queued-check QVs which APProcessQueuedCheck drains and prints
@@ -2054,10 +2116,60 @@ string APGetCheckText(int id = 0)
 void APCheckLocation(string objectiveText = "")
 {
     trMessageSetText(
-        "Checked <color1,1,0>" + objectiveText + "</color>\n\nComplete or quit the mission to send or receive items",
+        "Checked <color1,1,0>" + objectiveText + "</color>",
         -1
     );
-    trSoundPlayFN("campaign\fott\cinematics\fott07\clearedcity.wav");
+    APPlayGong();
+}
+
+int APSentIndexFor(int id = 0)
+{
+    int n = gAPSentIds.size();
+    int i = 0;
+    for (i = 0; i < n; i++)
+    {
+        if (gAPSentIds[i] == id) { return (i); }
+    }
+    return (-1);
+}
+
+string APSentTextFor(int id = 0)
+{
+    int i = APSentIndexFor(id);
+    if (i < 0) { return (""); }
+    return (gAPSentTexts[i]);
+}
+
+// Own items whose check already played the gong; the mailbox skips the gong
+// when they arrive.
+int[] gAPGongedOwnItems = default;
+
+void APNoteGongedOwnItem(int locId = 0)
+{
+    int i = APSentIndexFor(locId);
+    if (i < 0) { return; }
+    if (i >= gAPSentOwnItems.size()) { return; }
+    int itemId = gAPSentOwnItems[i];
+    if (itemId < 0) { return; }
+    if (gAPGongedOwnItems.size() == 0) { gAPGongedOwnItems = new int(32, -1); }
+    int n = gAPGongedOwnItems.size();
+    int j = 0;
+    for (j = 0; j < n; j++)
+    {
+        if (gAPGongedOwnItems[j] < 0) { gAPGongedOwnItems[j] = itemId; return; }
+    }
+}
+
+// True (and forgotten) when this arriving item already had its gong at the check.
+bool APTakeGongedOwnItem(int itemId = -1)
+{
+    int n = gAPGongedOwnItems.size();
+    int j = 0;
+    for (j = 0; j < n; j++)
+    {
+        if (gAPGongedOwnItems[j] == itemId) { gAPGongedOwnItems[j] = -1; return (true); }
+    }
+    return (false);
 }
 
 void APShowQueuedCheckMessage(int id = 0)
@@ -2086,6 +2198,13 @@ void APShowQueuedCheckMessage(int id = 0)
     }
 
     string objectiveText = APGetCheckText(id);
+    string sentText = APSentTextFor(id);
+    string sentLine = "";
+    if (sentText != "")
+    {
+        sentLine = "\n" + sentText;
+        trChatSend(0, sentText);
+    }
 
     if (objectiveText == "Scenario Victory")
     {
@@ -2095,17 +2214,18 @@ void APShowQueuedCheckMessage(int id = 0)
         }
         else
         {
-            trMessageSetText("<color0,1,0>Checked <color1,1,0>Scenario Victory</color>\n\nComplete or quit the mission to send or receive items.", 5);
+            trMessageSetText("<color0,1,0>Checked <color1,1,0>Scenario Victory</color>" + sentLine, 5);
         }
     }
     else
     {
         trMessageSetText(
-            "Checked <color1,1,0>" + objectiveText + "</color>\n\nComplete or quit the mission to send or receive items.",
+            "Checked <color1,1,0>" + objectiveText + "</color>" + sentLine,
             -1
         );
     }
-    trSoundPlayFN("campaign\fott\cinematics\fott07\clearedcity.wav");
+    APPlayGong();
+    APNoteGongedOwnItem(id);
 }
 
 // Legacy helper retained for compatibility if called from within this XS file.
@@ -2582,6 +2702,15 @@ int APGetScenarioStartingAge()
     return (1);
 }
 
+// Grants one starting tech unless the player already has it or is
+// researching it, so a mid-mission grant never re-applies a tech's effects.
+void APGrantStartingTech(int techId = -1)
+{
+    if (trTechStatusActive(1, techId) == true) { return; }
+    if (trTechStatusResearching(1, techId) == true) { return; }
+    trTechSetStatus(1, techId, 2);
+}
+
 // Apply progressive economy and military tech upgrades.
 // Must be called AFTER APSetPlayerCiv() â€" changing civilization wipes researched techs.
 // Tier X techs are awarded when: playerCount >= X AND scenarioStartingAge >= X.
@@ -2610,87 +2739,87 @@ void APApplyStartingTechs(int econHas = 0, int milHas = 0, int dockHas = 0, int 
     // Archaic techs always granted (every scenario starts at Archaic or later)
     if (econHas >= 1)
     {
-        trTechSetStatus(1, cTechHandAxe,    2);
-        trTechSetStatus(1, cTechPickaxe,    2);
-        trTechSetStatus(1, cTechHusbandry,  2);
+        APGrantStartingTech(cTechHandAxe);
+        APGrantStartingTech(cTechPickaxe);
+        APGrantStartingTech(cTechHusbandry);
     }
     if (econHas >= 1 && age >= 1)  // Classical+
     {
-        trTechSetStatus(1, cTechPlow,       2);
-        trTechSetStatus(1, cTechBowSaw,     2);
-        trTechSetStatus(1, cTechShaftMine,  2);
+        APGrantStartingTech(cTechPlow);
+        APGrantStartingTech(cTechBowSaw);
+        APGrantStartingTech(cTechShaftMine);
     }
     if (econHas >= 1 && age >= 2)  // Heroic+
     {
-        trTechSetStatus(1, cTechIrrigation, 2);
-        trTechSetStatus(1, cTechCarpenters, 2);
-        trTechSetStatus(1, cTechQuarry,     2);
+        APGrantStartingTech(cTechIrrigation);
+        APGrantStartingTech(cTechCarpenters);
+        APGrantStartingTech(cTechQuarry);
     }
     if (econHas >= 1 && age >= 3)  // Mythic
     {
-        trTechSetStatus(1, cTechFloodControl, 2);
+        APGrantStartingTech(cTechFloodControl);
     }
 
     // --- Starting Military Tech ---
     if (milHas >= 1 && age >= 1)  // Classical+
     {
-        trTechSetStatus(1, cTechCopperWeapons,  2);
-        trTechSetStatus(1, cTechCopperArmor,    2);
-        trTechSetStatus(1, cTechCopperShields,  2);
-        trTechSetStatus(1, cTechMediumInfantry, 2);
-        trTechSetStatus(1, cTechMediumArchers,  2);
-        trTechSetStatus(1, cTechMediumCavalry,  2);
-        trTechSetStatus(1, cTechMediumAxemen,   2);
-        trTechSetStatus(1, cTechMediumSlingers, 2);
-        trTechSetStatus(1, cTechMediumSpearmen, 2);
+        APGrantStartingTech(cTechCopperWeapons);
+        APGrantStartingTech(cTechCopperArmor);
+        APGrantStartingTech(cTechCopperShields);
+        APGrantStartingTech(cTechMediumInfantry);
+        APGrantStartingTech(cTechMediumArchers);
+        APGrantStartingTech(cTechMediumCavalry);
+        APGrantStartingTech(cTechMediumAxemen);
+        APGrantStartingTech(cTechMediumSlingers);
+        APGrantStartingTech(cTechMediumSpearmen);
     }
     if (milHas >= 1 && age >= 2)  // Heroic+
     {
-        trTechSetStatus(1, cTechBronzeWeapons,        2);
-        trTechSetStatus(1, cTechBronzeArmor,          2);
-        trTechSetStatus(1, cTechBronzeShields,        2);
-        trTechSetStatus(1, cTechHeavyInfantry,        2);
-        trTechSetStatus(1, cTechHeavyArchers,         2);
-        trTechSetStatus(1, cTechHeavyCavalry,         2);
-        trTechSetStatus(1, cTechHeavyAxemen,          2);
-        trTechSetStatus(1, cTechHeavySlingers,        2);
-        trTechSetStatus(1, cTechHeavySpearmen,        2);
-        trTechSetStatus(1, cTechHeavyChariotArchers,  2);
-        trTechSetStatus(1, cTechHeavyCamelRiders,     2);
-        trTechSetStatus(1, cTechHeavyWarElephants,    2);
+        APGrantStartingTech(cTechBronzeWeapons);
+        APGrantStartingTech(cTechBronzeArmor);
+        APGrantStartingTech(cTechBronzeShields);
+        APGrantStartingTech(cTechHeavyInfantry);
+        APGrantStartingTech(cTechHeavyArchers);
+        APGrantStartingTech(cTechHeavyCavalry);
+        APGrantStartingTech(cTechHeavyAxemen);
+        APGrantStartingTech(cTechHeavySlingers);
+        APGrantStartingTech(cTechHeavySpearmen);
+        APGrantStartingTech(cTechHeavyChariotArchers);
+        APGrantStartingTech(cTechHeavyCamelRiders);
+        APGrantStartingTech(cTechHeavyWarElephants);
     }
     if (milHas >= 1 && age >= 3)  // Mythic
     {
-        trTechSetStatus(1, cTechIronWeapons,             2);
-        trTechSetStatus(1, cTechIronArmor,               2);
-        trTechSetStatus(1, cTechIronShields,             2);
-        trTechSetStatus(1, cTechChampionInfantry,        2);
-        trTechSetStatus(1, cTechChampionArchers,         2);
-        trTechSetStatus(1, cTechChampionCavalry,         2);
-        trTechSetStatus(1, cTechChampionAxemen,          2);
-        trTechSetStatus(1, cTechChampionSlingers,        2);
-        trTechSetStatus(1, cTechChampionSpearmen,        2);
-        trTechSetStatus(1, cTechChampionChariotArchers,  2);
-        trTechSetStatus(1, cTechChampionCamelRiders,     2);
-        trTechSetStatus(1, cTechChampionWarElephants,    2);
+        APGrantStartingTech(cTechIronWeapons);
+        APGrantStartingTech(cTechIronArmor);
+        APGrantStartingTech(cTechIronShields);
+        APGrantStartingTech(cTechChampionInfantry);
+        APGrantStartingTech(cTechChampionArchers);
+        APGrantStartingTech(cTechChampionCavalry);
+        APGrantStartingTech(cTechChampionAxemen);
+        APGrantStartingTech(cTechChampionSlingers);
+        APGrantStartingTech(cTechChampionSpearmen);
+        APGrantStartingTech(cTechChampionChariotArchers);
+        APGrantStartingTech(cTechChampionCamelRiders);
+        APGrantStartingTech(cTechChampionWarElephants);
     }
 
     // --- Starting Dock Tech ---
     if (dockHas >= 1 && age >= 1)  // Classical+
     {
-        trTechSetStatus(1, cTechPurseSeine,   2);
-        trTechSetStatus(1, cTechEnclosedDeck, 2);
-        trTechSetStatus(1, cTechHeroicFleet,  2);
+        APGrantStartingTech(cTechPurseSeine);
+        APGrantStartingTech(cTechEnclosedDeck);
+        APGrantStartingTech(cTechHeroicFleet);
     }
     if (dockHas >= 1 && age >= 2)  // Heroic+
     {
-        trTechSetStatus(1, cTechSaltAmphora,   2);
-        trTechSetStatus(1, cTechHeavyWarships, 2);
+        APGrantStartingTech(cTechSaltAmphora);
+        APGrantStartingTech(cTechHeavyWarships);
     }
     if (dockHas >= 1 && age >= 3)  // Mythic
     {
-        trTechSetStatus(1, cTechChampionWarships,  2);
-        trTechSetStatus(1, cTechConscriptSailors,  2);
+        APGrantStartingTech(cTechChampionWarships);
+        APGrantStartingTech(cTechConscriptSailors);
     }
 
     // --- Starting Buildings Tech ---
@@ -2704,43 +2833,43 @@ void APApplyStartingTechs(int econHas = 0, int milHas = 0, int dockHas = 0, int 
 
     if (bldgsHas >= 1 && age >= 1)  // Classical+ (all civs)
     {
-        trTechSetStatus(1, cTechCrenellations, 2);
-        trTechSetStatus(1, cTechBoilingOil,    2);
-        trTechSetStatus(1, cTechSignalFires,   2);
-        trTechSetStatus(1, cTechMasons,        2);
-        trTechSetStatus(1, cTechStoneWall,     2);
-        trTechSetStatus(1, cTechWatchTower,    2);
+        APGrantStartingTech(cTechCrenellations);
+        APGrantStartingTech(cTechBoilingOil);
+        APGrantStartingTech(cTechSignalFires);
+        APGrantStartingTech(cTechMasons);
+        APGrantStartingTech(cTechStoneWall);
+        APGrantStartingTech(cTechWatchTower);
     }
     if (bldgsHas >= 1 && age >= 1 && _isAtlantean)  // Classical+ Atlantean only
     {
-        trTechSetStatus(1, cTechBronzeWall, 2);
+        APGrantStartingTech(cTechBronzeWall);
     }
     if (bldgsHas >= 1 && age >= 1 && (_isGreek || _isEgyptian))  // Classical+ Greek/Egyptian only
     {
-        trTechSetStatus(1, cTechFortifiedWall, 2);
+        APGrantStartingTech(cTechFortifiedWall);
     }
     if (bldgsHas >= 1 && age >= 2)  // Heroic+ (all civs)
     {
-        trTechSetStatus(1, cTechCarrierPigeons,     2);
-        trTechSetStatus(1, cTechArchitects,         2);
-        trTechSetStatus(1, cTechFortifiedTownCenter, 2);
+        APGrantStartingTech(cTechCarrierPigeons);
+        APGrantStartingTech(cTechArchitects);
+        APGrantStartingTech(cTechFortifiedTownCenter);
     }
     if (bldgsHas >= 1 && age >= 2 && (_isGreek || _isEgyptian || _isAtlantean))  // Heroic+ non-Norse
     {
-        trTechSetStatus(1, cTechGuardTower, 2);
+        APGrantStartingTech(cTechGuardTower);
     }
     if (bldgsHas >= 1 && age >= 2 && _isAtlantean)  // Heroic+ Atlantean only
     {
-        trTechSetStatus(1, cTechIronWall, 2);
+        APGrantStartingTech(cTechIronWall);
     }
     if (bldgsHas >= 1 && age >= 3)  // Mythic (all civs)
     {
-        trTechSetStatus(1, cTechOrichalcumWall, 2);
+        APGrantStartingTech(cTechOrichalcumWall);
     }
     if (bldgsHas >= 1 && age >= 3 && _isEgyptian)  // Mythic Egyptian only
     {
-        trTechSetStatus(1, cTechCitadelWall,  2);
-        trTechSetStatus(1, cTechBallistaTower, 2);
+        APGrantStartingTech(cTechCitadelWall);
+        APGrantStartingTech(cTechBallistaTower);
     }
 }
 
@@ -2751,11 +2880,13 @@ void APApplyStartingTechs(int econHas = 0, int milHas = 0, int dockHas = 0, int 
 // APTrapScheduleNext â€" schedule the next trap to fire after a per-scenario
 // delay.  Tagging firstInScenario=true uses a longer initial delay so the
 // player has time to set up before the first trap lands.
-void APTrapScheduleNext(bool firstInScenario = false)
+void APTrapScheduleNext(bool firstInScenario = false, bool fast = false)
 {
     if (gAPTrapQueueSize <= 0) { gAPTrapPending = false; return; }
     // 45-600 seconds (45s to 10 minutes)
     float delay = xsRandInt(45, 600);
+    // A trap arriving mid-mission into an empty queue fires at 1/5 delay.
+    if (fast == true) { delay = delay / 5.0; }
     gAPTrapFireTime = xsGetTime() + delay;
     gAPTrapPending  = true;
 }
@@ -2927,6 +3058,8 @@ void APComputeTitanUnlock()
     if (isChinese   == true) { ageWantId = cCHINESE_AGE_UNLOCK;   wantId = cCHINESE_TITAN_UNLOCK; }
     if (isJapanese  == true) { ageWantId = cJAPANESE_AGE_UNLOCK;  wantId = cJAPANESE_TITAN_UNLOCK; }
     if (isAztec     == true) { ageWantId = cAZTEC_AGE_UNLOCK;     wantId = cAZTEC_TITAN_UNLOCK; }
+    gAPCivAgeItem   = ageWantId;
+    gAPCivTitanItem = wantId;
     if (ageWantId < 0) { return; }
 
     int i = 0;
@@ -2997,15 +3130,49 @@ runImmediately
     // Scenario 12: Roc causes a game-breaking bug
     if (gAPScenarioId == 12) { trForbidProtounit(1, "Roc"); }
 
-    // Scenario 6: The Trojan Horse can only be built by Greek Villagers.
-    // Forbid all other villager types regardless of assigned god, and
-    // explicitly allow Greek Villagers in case a non-Greek god was assigned.
+    // Scenario 6: only Greek/Japanese villagers have TrojanHorseBuilding in their
+    // proto build list; give it to every other villager so any assigned god can build it.
     if (gAPScenarioId == 6)
     {
-        trForbidProtounit(1, "VillagerEgyptian");
-        trForbidProtounit(1, "VillagerNorse");
-        trForbidProtounit(1, "VillagerAtlantean");
-        trUnforbidProtounit(1, "VillagerGreek");
+        trProtounitAddTrain("VillagerEgyptian",      1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("VillagerNorse",         1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("VillagerDwarf",         1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("VillagerAtlantean",     1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("VillagerAtlanteanHero", 1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("VillagerChinese",       1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("Kuafu",                 1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("VillagerAztec",         1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("Berserk",               1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("ThrowingAxeman",        1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("Hirdman",               1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("Huskarl",               1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("Hersir",                1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("Godi",                  1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("HeroOfRagnarok",        1, "TrojanHorseBuilding", 3, 0);
+        trProtounitAddTrain("HeroOfRagnarokDwarf",   1, "TrojanHorseBuilding", 3, 0);
+    }
+
+    // NA 2: only Atlantean citizens have TempleOvergrown in their build list, so
+    // no other civ can repair the overgrown temples.  Row/col 255 keeps it hidden
+    // (repair-only, like the citizen entry) since the temple is free to place.
+    if (gAPScenarioId == 502)
+    {
+        trProtounitAddTrain("VillagerGreek",         1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("VillagerEgyptian",      1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("VillagerNorse",         1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("VillagerDwarf",         1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("VillagerChinese",       1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("Kuafu",                 1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("VillagerJapanese",      1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("VillagerAztec",         1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("Berserk",               1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("ThrowingAxeman",        1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("Hirdman",               1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("Huskarl",               1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("Hersir",                1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("Godi",                  1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("HeroOfRagnarok",        1, "TempleOvergrown", 255, 255);
+        trProtounitAddTrain("HeroOfRagnarokDwarf",   1, "TempleOvergrown", 255, 255);
     }
 
     // Scenarios that start at Classical Age or later get Sentry Tower ranged attack
@@ -3453,6 +3620,8 @@ runImmediately
     // can verify the game loaded THIS archipelago.xs (see APVersionSignal
     // in the generated ap_ai_runtime.xs).
     trExecuteOnAI(12, "APVersionSignal");
+    xsEnableRule("APItemMailboxPoll");
+    if (gAPScenarioId == 512) { xsEnableRule("APNA12ExtraGodPowers"); }
     trMusicPlayCurrent();
     xsDisableSelf();
 }
@@ -3612,6 +3781,18 @@ runImmediately
     xsDisableSelf();
 }
 
+// APLiveCheckSignal: writes trigger\ap_out_<tag>_CHECK_<id>.trg right away so
+// the AP client can send the check mid-mission (the AI echo log only reaches
+// disk when the scenario unloads).  The file name is the whole message.
+// APLiveTag comes from APInitItems in aom_state.xs and identifies the client
+// session; the client ignores files with any other tag (including 0).
+// uiSaveTriggers output is not mirrored to Steam Cloud; saveCamera's is.
+void APLiveCheckSignal(int id = 0)
+{
+    int liveTag = trQuestVarGet("APLiveTag");
+    trExecuteConsoleCommand("uiSaveTriggers(\"ap_out_" + liveTag + "_CHECK_" + id + "\")");
+}
+
 // APProcessQueuedCheck â€" drains the queued-check QVs (set by scenario
 // triggers) and emits "AP_CHECK:<id>" by invoking the generated AI bridge
 // function, so scenario triggers only need to set the QVs (older 2-line
@@ -3635,12 +3816,12 @@ runImmediately
         // Emit unconditionally — the AP client filters ids against the
         // slot's generated pool before sending, so disabled-feature bands
         // (relicsanity off, optional objectives off) are dropped client-side.
-        // No gating on gAPHasRelicCounter here: that flag depends on the
-        // aom_state.xs the game cached at launch and only affects the
+        // No gating on gAPHasRelicCounter here: that flag only affects the
         // toast/counter cosmetics.  Duplicate emits for already-checked ids
         // are harmless (client dedupes) and the bridge function exists for
         // every non-completion location.
         trExecuteOnAI(12, "APCheck_" + id);
+        APLiveCheckSignal(id);
     }
 }
 
@@ -3724,13 +3905,22 @@ void APCheckCampaignLock()
 
     trShowWinPopup(msg, "taunts\037 not a wise decision but a decision nonetheless.mp3", true);
 
-    if (gAPCampaignId == 1) { trExecuteOnAI(12, "APLocked_Greek"); }
-    if (gAPCampaignId == 2) { trExecuteOnAI(12, "APLocked_Egyptian"); }
-    if (gAPCampaignId == 3) { trExecuteOnAI(12, "APLocked_Norse"); }
-    if (gAPCampaignId == 4) { trExecuteOnAI(12, "APLocked_Final"); }
-    if (gAPCampaignId == 5) { trExecuteOnAI(12, "APLocked_NewAtlantis"); }
-    if (gAPCampaignId == 6) { trExecuteOnAI(12, "APLocked_GoldenGift"); }
-    if (gAPCampaignId == 7) { trExecuteOnAI(12, "APLocked_PillarsOfTheGods"); }
+    // Campaign open but key missing: AP_LOCKED:<campaign> would tell the client
+    // the section is locked, which it would misreport as a stale-cache restart.
+    if (hasUnlock == true && keyHeld == false)
+    {
+        trExecuteOnAI(12, "APLockedKey_" + gAPScenarioId);
+    }
+    else
+    {
+        if (gAPCampaignId == 1) { trExecuteOnAI(12, "APLocked_Greek"); }
+        if (gAPCampaignId == 2) { trExecuteOnAI(12, "APLocked_Egyptian"); }
+        if (gAPCampaignId == 3) { trExecuteOnAI(12, "APLocked_Norse"); }
+        if (gAPCampaignId == 4) { trExecuteOnAI(12, "APLocked_Final"); }
+        if (gAPCampaignId == 5) { trExecuteOnAI(12, "APLocked_NewAtlantis"); }
+        if (gAPCampaignId == 6) { trExecuteOnAI(12, "APLocked_GoldenGift"); }
+        if (gAPCampaignId == 7) { trExecuteOnAI(12, "APLocked_PillarsOfTheGods"); }
+    }
 
 
     xsEnableRule("APLockedDelay");
@@ -4326,6 +4516,23 @@ void APApplyAgeUnlocks()
     // force-set to status 2.
     APApplyMinorGodSelection(civCount);
 
+    // Reaching an age makes the engine activate the major god's own age tech
+    // (<Age>Age<God>) when it is obtainable; that tech activates the age's base
+    // tech (its units and techs) and makes the next one obtainable.  A scenario
+    // that starts past Archaic never reached its age by an age-up, so without
+    // this every later age-up in the mission skips its base tech.
+    if (scenarioFloor < 3)
+    {
+        string nextAgeName = "Classical";
+        if (scenarioFloor == 1) { nextAgeName = "Heroic"; }
+        if (scenarioFloor == 2) { nextAgeName = "Mythic"; }
+        int nextMajorTech = kbTechGetID(nextAgeName + "Age" + APMajorGodName());
+        if (nextMajorTech > 0)
+        {
+            if (trTechStatusCheck(1, nextMajorTech, 0) == true) { trTechSetStatus(1, nextMajorTech, 1); }
+        }
+    }
+
     // Cache cap for the watcher rule (APEnforceAgeLocks). AOM auto-enables
     // next-tier age techs when prereqs are researched, so we re-disable
     // forbidden tiers each tick.
@@ -4350,11 +4557,12 @@ void APApplyAgeUnlocks()
 // by the count.  HeroSpecialEffect items are switched on the description
 // string emitted from items/Items.py.
 //
-// Caller: APApplyItems.
+// Callers: APApplyItems (all items) and APLiveApplyItem (fromIndex = the one
+// item that just arrived mid-mission).
 //
 // EXTENDING: new heroes get a new section here (search for "Arkantos" /
 // "Ajax" / "Chiron" / etc.) and matching items in items/Items.py.
-void APApplyHeroBoosts()
+void APApplyHeroBoosts(int fromIndex = 9)
 {
     int i   = 0;
     int id  = 0;
@@ -4396,7 +4604,7 @@ void APApplyHeroBoosts()
     bool kasIsAManor         = false;
 
     // Start at 6 â€" indices 0-5 are flags (campaign unlocks, campaign ID, godsanity)
-    for (i = 9; i < gAPItemCount; i++)
+    for (i = fromIndex; i < gAPItemCount; i++)
     {
         id = gAPItems[i];
 
@@ -4696,76 +4904,19 @@ void APApplyHeroBoosts()
 // Apply items rule
 // -----------------------------------------------------------------------
 
-// =============================================================================
-// APApplyItems â€" second-stage scenario bootstrap (after APActivateScenario).
-// =============================================================================
-// Runs once per scenario, immediately after APActivateScenario completes.
-// Reads gAPItems[] and applies every received item to the running player:
-//   * Section/global flags from indices 0-8 â†’ gHasGreek / gHasNewAtlantis / ...
-//   * Lock check (APCheckCampaignLock) â€" bail if scenario's section isn't unlocked.
-//   * God announce, starting army spawn lookup.
-//   * APApplyAgeUnlocks â€" civ + age tech setup.
-//   * APApplyHeroBoosts â€" stat / special / action items.
-//   * Resource & passive-income items, villager carry / discount items.
-//   * Trap queue init (APTrapQueueInit + APTrapTimer enable).
-//   * Building transforms to match the assigned god's civilization.
-//
-// Self-disables when done.  All long-running watchers
-// (APRelicTrickleEnforce, APEnforceAgeLocks, APRandGP*,
-// APReapplyUnitUnlocks) are enabled here so they run for the rest of the
-// scenario.
-//
-// EXTENDING: new item categories get a new switch branch in this rule.
-// Counter accumulators for stackable items live as locals; once-only items
-// can apply directly inside the loop.
-// =============================================================================
-rule APApplyItems
-highFrequency
-inactive
-runImmediately
+// Set once APApplyItems has applied the items present at load.
+bool gAPItemsApplied = false;
+
+// APApplyItemEffects - resource, passive-income, starting-army, villager and
+// Progressive Wonder items in gAPItems[fromIndex..].  APApplyItems runs it
+// over every item at scenario start, APLiveApplyItem over the one item that
+// just arrived mid-mission.  Every effect adds to what is already applied, so
+// an item index must never be passed twice in one mission.
+void APApplyItemEffects(int fromIndex = 9, int toIndex = -1)
 {
-    APInitItems();
-
-    // Extract campaign unlock flags and campaign ID from indices 0-4:
-    //   [0]: 9001 = has Greek Scenarios,    9000 = no
-    //   [1]: 9002 = has Egyptian Scenarios, 9000 = no
-    //   [2]: 9003 = has Norse Scenarios,    9000 = no
-    //   [3]: 9004 = has Atlantis Key,       9000 = no
-    //   [4]: 9100 + campaign_id (for age unlock logic)
-    //   [5]: 9010 = godsanity on,           9000 = no
-    //   [6]: 9010 = gem_shop enabled,        9000 = no
-    gHasGreek    = false;
-    gHasEgyptian = false;
-    gHasNorse    = false;
-    gHasAtlantis = false;
-    gHasNewAtlantis = false;
-    gHasGoldenGift  = false;
-    gHasPillarsOfTheGods = false;
-    gAPRandomMajorGods = false;
-    if (gAPItemCount > 6)
-    {
-        if (gAPItems[0] == 9001) { gHasGreek    = true; }
-        if (gAPItems[1] == 9002) { gHasEgyptian = true; }
-        if (gAPItems[2] == 9003) { gHasNorse    = true; }
-        if (gAPItems[3] == 9004) { gHasAtlantis = true; }
-        if (gAPItems[5] == 9010) { gAPRandomMajorGods = true; }
-        // Scenario identity is driven by APScenarioID + APActivateScenario.
-        // Keep slot 4 for compatibility, but do not overwrite gAPCampaignId here.
-    }
-    if (gAPItemCount > 8)
-    {
-        if (gAPItems[7] == 9005) { gHasNewAtlantis = true; }
-        if (gAPItems[8] == 9006) { gHasGoldenGift  = true; }
-        if (gAPItems[9] == 9007) { gHasPillarsOfTheGods  = true; }
-    }
-
-    APInitScenarioKeys();
-    APCheckCampaignLock();
-    APAnnounceGod();
-    APFindStartingArmySpawn();
-    APApplyAgeUnlocks();
-    APApplyHeroBoosts();
-
+    int stopIndex = gAPItemCount;
+    if (toIndex >= 0) { stopIndex = toIndex; }
+    bool wonderSeen = false;
     int wood  = 0;
     int food  = 0;
     int gold  = 0;
@@ -4788,16 +4939,15 @@ runImmediately
     int itemId = 0;
     int i = 0;
     int j = 0;
-    // Reset Progressive Wonder tier; recounted from gAPItems below.  Capped at 6.
-    gAPWonderTier = 0;
     // Start at 6 â€" indices 0-5 are flags (campaign unlocks, campaign ID, godsanity)
-    for (i = 9; i < gAPItemCount; i++)
+    for (i = fromIndex; i < stopIndex; i++)
     {
         itemId = gAPItems[i];
 
         if (itemId == cPROGRESSIVE_WONDER && gAPWonderTier < 6)
         {
             gAPWonderTier = gAPWonderTier + 1;
+            wonderSeen = true;
         }
 
         if (itemId == cSTARTING_WOOD_SMALL)    { wood  += 50;  }
@@ -5206,9 +5356,772 @@ runImmediately
     // Called here so effects reflect the final gAPWonderTier after all items
     // are counted.  APActivateScenario also calls this on first load; this
     // call handles subsequent scenario re-entries when new items arrived.
-    APApplyProgressiveWonder();
+    if ((fromIndex <= 9) || (wonderSeen == true)) { APApplyProgressiveWonder(); }
+}
+
+// =============================================================================
+// APApplyItems â€" second-stage scenario bootstrap (after APActivateScenario).
+// =============================================================================
+// Runs once per scenario, immediately after APActivateScenario completes.
+// Reads gAPItems[] and applies every received item to the running player:
+//   * Section/global flags from indices 0-8 â†’ gHasGreek / gHasNewAtlantis / ...
+//   * Lock check (APCheckCampaignLock) â€" bail if scenario's section isn't unlocked.
+//   * God announce, starting army spawn lookup.
+//   * APApplyAgeUnlocks â€" civ + age tech setup.
+//   * APApplyHeroBoosts â€" stat / special / action items.
+//   * Resource & passive-income items, villager carry / discount items.
+//   * Trap queue init (APTrapQueueInit + APTrapTimer enable).
+//   * Building transforms to match the assigned god's civilization.
+//
+// Self-disables when done.  All long-running watchers
+// (APRelicTrickleEnforce, APEnforceAgeLocks, APRandGP*,
+// APReapplyUnitUnlocks) are enabled here so they run for the rest of the
+// scenario.
+//
+// EXTENDING: new item categories get a new switch branch in APApplyItemEffects
+// (or their own Apply function) and a case in APLiveApplyItem.  Counter
+// accumulators for stackable items live as locals; once-only items can apply
+// directly inside the loop.
+// =============================================================================
+rule APApplyItems
+highFrequency
+inactive
+runImmediately
+{
+    APInitItems();
+
+    // Extract campaign unlock flags and campaign ID from indices 0-4:
+    //   [0]: 9001 = has Greek Scenarios,    9000 = no
+    //   [1]: 9002 = has Egyptian Scenarios, 9000 = no
+    //   [2]: 9003 = has Norse Scenarios,    9000 = no
+    //   [3]: 9004 = has Atlantis Key,       9000 = no
+    //   [4]: 9100 + campaign_id (for age unlock logic)
+    //   [5]: 9010 = godsanity on,           9000 = no
+    //   [6]: 9010 = gem_shop enabled,        9000 = no
+    gHasGreek    = false;
+    gHasEgyptian = false;
+    gHasNorse    = false;
+    gHasAtlantis = false;
+    gHasNewAtlantis = false;
+    gHasGoldenGift  = false;
+    gHasPillarsOfTheGods = false;
+    gAPRandomMajorGods = false;
+    if (gAPItemCount > 6)
+    {
+        if (gAPItems[0] == 9001) { gHasGreek    = true; }
+        if (gAPItems[1] == 9002) { gHasEgyptian = true; }
+        if (gAPItems[2] == 9003) { gHasNorse    = true; }
+        if (gAPItems[3] == 9004) { gHasAtlantis = true; }
+        if (gAPItems[5] == 9010) { gAPRandomMajorGods = true; }
+        // Scenario identity is driven by APScenarioID + APActivateScenario.
+        // Keep slot 4 for compatibility, but do not overwrite gAPCampaignId here.
+    }
+    if (gAPItemCount > 8)
+    {
+        if (gAPItems[7] == 9005) { gHasNewAtlantis = true; }
+        if (gAPItems[8] == 9006) { gHasGoldenGift  = true; }
+        if (gAPItems[9] == 9007) { gHasPillarsOfTheGods  = true; }
+    }
+
+    APInitScenarioKeys();
+    APCheckCampaignLock();
+    APAnnounceGod();
+    APFindStartingArmySpawn();
+    APApplyAgeUnlocks();
+    APApplyHeroBoosts();
+
+    // Reset Progressive Wonder tier; recounted from gAPItems below.  Capped at 6.
+    gAPWonderTier = 0;
+    APApplyItemEffects(9);
+    gAPItemsApplied = true;
 
     xsDisableSelf();
+}
+
+// =============================================================================
+// Mid-mission item application
+// =============================================================================
+// Items that arrive while a mission runs reach the game through the item
+// mailbox below and are applied one at a time by APLiveApplyItem.  The next
+// mission start or restart applies every item from aom_state.xs as usual
+// (APItemsAtLoad counts them), so nothing is ever applied twice.
+
+// Trap item id -> trap_type (aomItemData.TRAP_*.trap_type in Items.py).
+int APTrapTypeForItem(int itemId = -1)
+{
+    if ((itemId >= 9980) && (itemId <= 9995)) { return (itemId - 9979); }
+    if ((itemId >= 9950) && (itemId <= 9979)) { return (itemId - 9933); }
+    if (itemId == 9940) { return (47); }
+    return (0);
+}
+
+// Campaign / scenario unlocks, keys, key rings, victory: nothing to apply
+// inside a mission.
+bool APIsOutOfMissionItem(int itemId = -1)
+{
+    if ((itemId >= 3500) && (itemId <= 3799)) { return (true); }
+    if (itemId == 9999) { return (true); }
+    return (false);
+}
+
+// Starting-army and hero-joins items (spawned next to ReinforcementSpawnID).
+bool APIsSpawnItem(int itemId = -1)
+{
+    if ((itemId >= 4000) && (itemId <= 4057)) { return (true); }
+    if (itemId == cODYSSEUS_JOINS) { return (true); }
+    return (false);
+}
+
+bool APIsHeroItem(int itemId = -1)
+{
+    if ((itemId >= 2000) && (itemId <= 3199)) { return (true); }
+    if ((itemId >= 3300) && (itemId <= 3409)) { return (true); }
+    return (false);
+}
+
+// Hero items that switch an effect on once; APApplyHeroBoosts ignores copies.
+bool APIsHeroFlagItem(int itemId = -1)
+{
+    if (itemId == cREGINLEIF_PROJECTILE) { return (true); }
+    if ((itemId >= 2600) && (itemId <= 3199)) { return (true); }
+    if ((itemId >= 3300) && (itemId <= 3302)) { return (true); }
+    return (false);
+}
+
+bool APItemHeldBefore(int itemId = -1, int endIndex = 0)
+{
+    int i = 9;
+    for (i = 9; i < endIndex; i++)
+    {
+        if (gAPItems[i] == itemId) { return (true); }
+    }
+    return (false);
+}
+
+int APCountItem(int itemId = -1)
+{
+    int n = 0;
+    int i = 9;
+    for (i = 9; i < gAPItemCount; i++)
+    {
+        if (gAPItems[i] == itemId) { n++; }
+    }
+    return (n);
+}
+
+// Unit and myth-unit unlocks (Items.py 3200-3299 / 5016-5036).
+bool APIsUnitGateItem(int itemId = -1)
+{
+    if ((itemId >= 3200) && (itemId <= 3299)) { return (true); }
+    if ((itemId >= 5016) && (itemId <= 5036)) { return (true); }
+    return (false);
+}
+
+// Item-gated unit forbids (APForbidItemGatedUnits in aom_state.xs, which also
+// lifts them for unlocks that arrived mid-mission), then the scenario rules
+// that outrank an unlock.  Run by APReapplyUnitUnlocks and on a live unlock.
+void APApplyUnitGates()
+{
+    APForbidItemGatedUnits();
+    // Scenario 12: Roc causes a game-breaking bug (see APActivateScenarioStage2).
+    if (gAPScenarioId == 12) { trForbidProtounit(1, "Roc"); }
+}
+
+// Classical / Heroic / Mythic base age tech of the civ being played.
+int APCivBaseAgeTech(int tier = 0)
+{
+    string civ = "";
+    if (gAPCivAgeItem == cGREEK_AGE_UNLOCK)     { civ = "Greek"; }
+    if (gAPCivAgeItem == cEGYPTIAN_AGE_UNLOCK)  { civ = "Egyptian"; }
+    if (gAPCivAgeItem == cNORSE_AGE_UNLOCK)     { civ = "Norse"; }
+    if (gAPCivAgeItem == cATLANTEAN_AGE_UNLOCK) { civ = "Atlantean"; }
+    if (gAPCivAgeItem == cCHINESE_AGE_UNLOCK)   { civ = "Chinese"; }
+    if (gAPCivAgeItem == cJAPANESE_AGE_UNLOCK)  { civ = "Japanese"; }
+    if (gAPCivAgeItem == cAZTEC_AGE_UNLOCK)     { civ = "Aztec"; }
+    if (civ == "") { return (-1); }
+    string ageName = "Classical";
+    if (tier == 2) { ageName = "Heroic"; }
+    if (tier == 3) { ageName = "Mythic"; }
+    return (kbTechGetID(ageName + "Age" + civ));
+}
+
+// Makes an age tech researchable unless the player already has it.
+void APLiveOpenTech(int techId = -1)
+{
+    if (techId < 0) { return; }
+    if (trTechStatusActive(1, techId) == true) { return; }
+    if (trTechStatusResearching(1, techId) == true) { return; }
+    trTechSetStatus(1, techId, 1);
+}
+
+// Another of the played civ's age unlocks arrived mid-mission: raise the age
+// cap as APApplyAgeUnlocks would after a restart.  APEnforceAgeLocks then opens
+// the next age as soon as the cap covers it.
+int APLiveRaiseAgeCap(int ageCount = 0)
+{
+    int newCap = ageCount;
+    int startFloor = APGetStartingAgeCount(gAPScenarioId);
+    if (startFloor > newCap) { newCap = startFloor; }
+    if (newCap > 3) { newCap = 3; }
+    if (newCap <= gAPAgeCap) { return (-1); }
+    // aom_state.xs from an older client carries no tier choices to open.
+    if (trQuestVarGet("APLiveUnlocks") < 1) { return (0); }
+    gAPAgeCap = newCap;
+    return (1);
+}
+
+// Opens the age tier the player may research next (its base age tech and both
+// seeded minor-god choices from the APAgeTier<tier>A/B quest vars) when it is
+// closed: locked earlier, or never opened by the engine.  A tier with either
+// choice already open, researching or researched is left alone.
+void APOpenAgeTier(int tier = 0)
+{
+    int choiceA = trQuestVarGet("APAgeTier" + tier + "A");
+    int choiceB = trQuestVarGet("APAgeTier" + tier + "B");
+    if ((choiceA <= 0) || (choiceB <= 0)) { return; }
+    if (trTechStatusCheck(1, choiceA, 0) == false) { return; }
+    if (trTechStatusCheck(1, choiceB, 0) == false) { return; }
+    APLiveOpenTech(APCivBaseAgeTech(tier));
+    APLiveOpenTech(choiceA);
+    APLiveOpenTech(choiceB);
+}
+
+int APLiveQueueTrap(int trapType = 0)
+{
+    int cap = trQuestVarGet("APTrapQueueCap");
+    if (gAPTrapQueueSize >= cap) { return (0); }
+    bool wasEmpty = false;
+    if (gAPTrapQueueSize <= 0) { wasEmpty = true; }
+    APTrapPushBack(trapType);
+    xsEnableRule("APTrapTimer");
+    trQuestVarSet("APTrapActive", 1);
+    if (gAPTrapPending == false) { APTrapScheduleNext(false, wasEmpty); }
+    return (1);
+}
+
+// gAPItems indices of starting armies that arrived while the spawn unit was
+// dead; APStartingArmyRevive spawns them at it once it is alive again.
+int[] gAPReviveQueue = default;
+
+void APQueueReviveSpawn(int itemIndex = -1)
+{
+    if (gAPReviveQueue.size() == 0) { gAPReviveQueue = new int(64, -1); }
+    int n = gAPReviveQueue.size();
+    int j = 0;
+    for (j = 0; j < n; j++)
+    {
+        if (gAPReviveQueue[j] < 0)
+        {
+            gAPReviveQueue[j] = itemIndex;
+            xsEnableRule("APStartingArmyRevive");
+            return;
+        }
+    }
+}
+
+rule APStartingArmyRevive
+minInterval 1
+inactive
+{
+    APFindStartingArmySpawn();
+    trUnitSelectClear();
+    trUnitSelectByID(gStartingArmySpawnID);
+    if (trUnitAlive() == false) { return; }
+    int n = gAPReviveQueue.size();
+    int j = 0;
+    int spawned = 0;
+    int itemIndex = -1;
+    for (j = 0; j < n; j++)
+    {
+        itemIndex = gAPReviveQueue[j];
+        if (itemIndex >= 0)
+        {
+            APApplyItemEffects(itemIndex, itemIndex + 1);
+            gAPReviveQueue[j] = -1;
+            spawned++;
+        }
+    }
+    if (spawned > 0) { trChatSend(0, "<color0,1,0>Your waiting starting armies have arrived.</color>"); }
+    xsDisableSelf();
+}
+
+// Applies one item that arrived mid-mission.  Returns 1 when it took effect
+// now, 2 when it waits for the spawn unit to be revived, 0 when it needs a
+// mission restart, -1 when it does nothing in a mission.
+int APLiveApplyItem(int itemId = -1)
+{
+    if (itemId <= 0) { return (0); }
+    // Spent / shown in the AP client's Gem Shop tab, which updates on arrival.
+    if ((itemId == cGEM) || (itemId == cPROGRESSIVE_SHOP_INFO)) { return (1); }
+    if (APIsOutOfMissionItem(itemId) == true) { return (-1); }
+    int cap = trQuestVarGet("APItemsCap");
+    if (gAPItemCount >= cap) { return (0); }
+    int newIndex = gAPItemCount;
+    gAPItems[newIndex] = itemId;
+    gAPItemCount = newIndex + 1;
+
+    int trapType = APTrapTypeForItem(itemId);
+    if (trapType > 0) { return (APLiveQueueTrap(trapType)); }
+
+    // Age unlocks of the played civ raise the age cap; the 4th (or a retired
+    // Titan item) lifts the Titan lock instead.  Other civs' do nothing here.
+    if ((itemId >= cGREEK_AGE_UNLOCK) && (itemId <= cAZTEC_TITAN_UNLOCK))
+    {
+        if ((itemId != gAPCivAgeItem) && (itemId != gAPCivTitanItem)) { return (-1); }
+        APComputeTitanUnlock();
+        if (itemId == gAPCivTitanItem) { return (1); }
+        int ageCount = APCountItem(itemId);
+        if (ageCount >= 4) { return (1); }
+        return (APLiveRaiseAgeCap(ageCount));
+    }
+
+    if (APIsUnitGateItem(itemId) == true)
+    {
+        // aom_state.xs from an older client keeps re-forbidding the unit.
+        if (trQuestVarGet("APLiveUnlocks") < 1) { return (0); }
+        APApplyUnitGates();
+        return (1);
+    }
+
+    // Starting techs: what a restart would grant, unless a copy already did.
+    if ((itemId >= cSTARTING_ECONOMY_TECH) && (itemId <= cSTARTING_BUILDINGS_TECH))
+    {
+        if (APItemHeldBefore(itemId, newIndex) == true) { return (-1); }
+        int econTech = 0;
+        int milTech  = 0;
+        int dockTech = 0;
+        int bldgTech = 0;
+        if (itemId == cSTARTING_ECONOMY_TECH)   { econTech = 1; }
+        if (itemId == cSTARTING_MILITARY_TECH)  { milTech  = 1; }
+        if (itemId == cSTARTING_DOCK_TECH)      { dockTech = 1; }
+        if (itemId == cSTARTING_BUILDINGS_TECH) { bldgTech = 1; }
+        APApplyStartingTechs(econTech, milTech, dockTech, bldgTech);
+        return (1);
+    }
+
+    // Starting armies only ever spawn at the scenario's spawn unit; while it is
+    // gone they wait for the next mission start or restart.
+    if (APIsSpawnItem(itemId) == true)
+    {
+        APFindStartingArmySpawn();
+        trUnitSelectClear();
+        trUnitSelectByID(gStartingArmySpawnID);
+        bool spawnAlive = trUnitAlive();
+        if (spawnAlive == false) { APQueueReviveSpawn(newIndex); return (2); }
+        APApplyItemEffects(newIndex);
+        return (1);
+    }
+
+    if (APIsHeroItem(itemId) == true)
+    {
+        bool alreadyOn = false;
+        if (APIsHeroFlagItem(itemId) == true) { alreadyOn = APItemHeldBefore(itemId, newIndex); }
+        if (alreadyOn == false) { APApplyHeroBoosts(newIndex); }
+        return (1);
+    }
+
+    // Starting resources, passive income, villager carry / cost, Chiron's
+    // swimming, favor on kill, Progressive Wonder.  Relic trickle / effect items
+    // (25-38) need nothing more: APRelicTrickleEnforce re-reads gAPItems.
+    if ((itemId >= 1) && (itemId <= 38)) { APApplyItemEffects(newIndex); return (1); }
+    if ((itemId >= 5000) && (itemId <= 5040)) { APApplyItemEffects(newIndex); return (1); }
+    if (itemId == cPROGRESSIVE_WONDER) { APApplyItemEffects(newIndex); return (1); }
+    return (0);
+}
+
+// Item mailbox.  For every received-item count the AP client creates a silent
+// ~0.8 s sound ap\m<APLiveTag>_<count>.wav in the local mod's game\sound folder
+// (GameClient.write_item_mailbox), plus one ~0.5 s sound per decimal digit of
+// that count's item id, ap\m<tag>_<count>_d<place>_<digit>.wav, and never
+// rewrites one: the game keeps played sounds open, so a rewrite is refused
+// (measured).  A missing sound's completion event fires at once and an
+// existing one's after its length, so probing <count at load + 1>, <+2>, ...
+// finds each item that arrived since the mission loaded, and trying digits 0-9
+// at each place reads its id.  A pause mid-play can make a present file look
+// missing (retried later) but never the reverse, so neither a notice nor an id
+// can be faked.  APItemsAtLoad and APLiveTag come from APInitItems in
+// aom_state.xs; the APMail* quest vars are diagnostics readable from any XS file.
+const int cAPMailDigits = 4;   // GameClient.MAILBOX_DIGITS
+int  gAPMailKnown    = -1;
+int  gAPMailProbe    = 0;
+int  gAPMailStartMs  = 0;
+bool gAPMailBusy     = false;
+// Phase 0 probes the next count's file, phase 1 that count's digit files,
+// phase 2 its sender flag (_x0 same sender as the count before, _x1 another),
+// phase 3 its sender's slot digits (_s<place>_<digit>).
+int  gAPMailPhase    = 0;
+int  gAPMailItemValue = 0;    // the item id read in phase 1
+int  gAPMailFlag      = 0;    // which flag phase 2 is probing (0 or 1)
+int  gAPMailPrevSender = -1;  // sender of the count before, -1 if unknown
+// At most cAPMailSenderReads full slot reads per batch (one per new sender);
+// "same sender" needs only the flag.
+const int cAPMailSenderReads = 10;
+int  gAPMailBatchSenderReads = 0;
+int  gAPMailPlace    = 0;
+int  gAPMailPlaceVal = 1;
+int  gAPMailDigit    = 0;
+int  gAPMailValue    = 0;
+int  gAPMailScans    = 0;
+int  gAPMailApplied  = 0;
+int  gAPMailRestart  = 0;
+int  gAPMailOther    = 0;
+int  gAPMailShown    = 0;
+// The batch since the last notice: the top message names the first
+// cAPMailNamesShown items, the chat log gets a line for each of the first
+// cAPMailChatLines.
+const int cAPMailNamesShown = 3;
+const int cAPMailChatLines  = 10;
+int    gAPMailBatch        = 0;
+int    gAPMailBatchRestart = 0;
+int    gAPMailBatchNamed   = 0;
+int    gAPMailBatchChatted = 0;
+int    gAPMailBatchGonged  = 0;   // own items whose check already gonged
+int    gAPMailBatchQuiet   = 0;   // own items the check toast already named
+int    gAPMailBatchRevive  = 0;   // starting armies waiting for the spawn unit
+string gAPMailNamesHead    = "";
+string gAPMailNamesLast    = "";
+// A fresh sound-event id per probe, wrapping after 10000 (~430 items in one
+// burst); an id firing again was measured to work (burst_test.py, 2026-11-25).
+int  gAPMailEventId  = 20000;
+
+void APMailboxProbe()
+{
+    // A gong is playing: stop here, APItemMailboxPoll resumes from this state.
+    int now = xsGetTimeMS();
+    if (now < gAPGongQuietUntil) { gAPMailBusy = false; return; }
+    gAPMailBusy = true;
+    gAPMailProbe = gAPMailKnown + 1;
+    gAPMailStartMs = xsGetTimeMS();
+    gAPMailEventId = gAPMailEventId + 1;
+    if (gAPMailEventId > 29999) { gAPMailEventId = 20000; }
+    int liveTag = trQuestVarGet("APLiveTag");
+    trQuestVarSet("APMailProbes", trQuestVarGet("APMailProbes") + 1);
+    string sound = "ap\\m" + liveTag + "_" + gAPMailProbe;
+    if (gAPMailPhase == 1) { sound = sound + "_d" + gAPMailPlace + "_" + gAPMailDigit; }
+    if (gAPMailPhase == 2) { sound = sound + "_x" + gAPMailFlag; }
+    if (gAPMailPhase == 3) { sound = sound + "_s" + gAPMailPlace + "_" + gAPMailDigit; }
+    trEventSetHandler(gAPMailEventId, "APMailboxSoundDone");
+    trSoundPlayFN(sound + ".wav", gAPMailEventId);
+}
+
+string APMailItemName(int itemId = -1)
+{
+    if (itemId < 0) { return (""); }
+    if (itemId >= gAPItemNames.size()) { return (""); }
+    return (gAPItemNames[itemId]);
+}
+
+string APMailWhite(string text = "")
+{
+    return ("<color1,1,1>" + text + "</color>");
+}
+
+// The item's name in its quality colour, "" when it has no name.
+string APMailItemText(int itemId = -1)
+{
+    string name = APMailItemName(itemId);
+    if (name == "") { return (""); }
+    string colour = "0,0.93,0.93";
+    if (itemId < gAPItemColors.size())
+    {
+        if (gAPItemColors[itemId] != "") { colour = gAPItemColors[itemId]; }
+    }
+    return ("<color" + colour + ">" + name + "</color>");
+}
+
+string APMailSenderText(string senderName = "")
+{
+    return (APMailWhite(" from ") + "<color1,1,0>" + senderName + "</color>");
+}
+
+// "" for our own slot (the check toast already said "Found your X") and for
+// slots without a name.
+string APMailSenderName(int slot = -1)
+{
+    if (slot < 0) { return (""); }
+    int selfSlot = trQuestVarGet("APSelfSlot");
+    if (slot == selfSlot) { return (""); }
+    if (slot >= gAPPlayerNames.size()) { return (""); }
+    return (gAPPlayerNames[slot]);
+}
+
+int  gAPMailBatchSlot  = -1;     // sender of the batch's first item
+bool gAPMailBatchMixed = false;  // a later item had another (or no known) sender
+
+void APMailboxNotice()
+{
+    int total = gAPMailApplied + gAPMailRestart + gAPMailOther;
+    gAPMailShown = total;
+    trQuestVarSet("APMailShown", total);
+
+    int batch = gAPMailBatch;
+    int loud = batch - gAPMailBatchQuiet;
+    int shown = gAPMailBatchNamed;
+    if (shown > cAPMailNamesShown) { shown = cAPMailNamesShown; }
+    int more = loud - shown;
+    // Colour tags stay flat (never nested): names are already wrapped in theirs.
+    string itemText = "";
+    if (shown == 0)
+    {
+        itemText = APMailWhite("" + loud + " new items");
+        if (loud == 1) { itemText = APMailWhite("1 new item"); }
+    }
+    else if (more > 0)
+    {
+        itemText = gAPMailNamesLast;
+        if (gAPMailNamesHead != "") { itemText = gAPMailNamesHead + APMailWhite(", ") + gAPMailNamesLast; }
+        itemText = itemText + APMailWhite(" and " + more + " more");
+    }
+    else
+    {
+        itemText = gAPMailNamesLast;
+        if (gAPMailNamesHead != "") { itemText = gAPMailNamesHead + APMailWhite(" and ") + gAPMailNamesLast; }
+    }
+    // XS evaluates `x = "a" + x` as `x = x + "a"`, so prepend into a new string.
+    string noticeText = APMailWhite("Received ") + itemText;
+    string fromName = "";
+    if (gAPMailBatchMixed == false) { fromName = APMailSenderName(gAPMailBatchSlot); }
+    if (fromName != "") { noticeText = noticeText + APMailSenderText(fromName); }
+
+    string restartText = "";
+    if (gAPMailBatchRestart > 0)
+    {
+        restartText = "Restart the mission to apply " + gAPMailBatchRestart + " of them.";
+        if (gAPMailBatchRestart == batch) { restartText = "Restart the mission to apply them."; }
+        if (batch == 1) { restartText = "Restart the mission to apply it."; }
+    }
+    if (gAPMailBatchRevive > 0)
+    {
+        string reviveText = "Starting armies arrive when your hero is revived.";
+        if (restartText == "") { restartText = reviveText; }
+        else { restartText = restartText + "\n" + reviveText; }
+    }
+    if (loud == 0)
+    {
+        if (restartText != "")
+        {
+            trMessageSetText(APMailWhite(restartText), 15);
+            trChatSend(0, APMailWhite(restartText));
+        }
+    }
+    else if (restartText == "") { trMessageSetText(noticeText, 8); }
+    else { trMessageSetText(noticeText + "\n\n" + APMailWhite(restartText), 15); }
+    if (batch > gAPMailBatchGonged) { APPlayGong(); }
+
+    // Items without their own chat line (past cAPMailChatLines, or no names
+    // in an older aom_state.xs) get one summary line.
+    int unchatted = loud - gAPMailBatchChatted;
+    if (unchatted > 0)
+    {
+        string chatText = "Received " + unchatted + " new items";
+        if (unchatted == 1) { chatText = "Received 1 new item"; }
+        if (gAPMailBatchChatted > 0)
+        {
+            chatText = "Received " + unchatted + " more items";
+            if (unchatted == 1) { chatText = "Received 1 more item"; }
+        }
+        if (restartText != "") { chatText = chatText + ". " + restartText; }
+        else { chatText = chatText + "."; }
+        trChatSend(0, APMailWhite(chatText));
+    }
+
+    gAPMailBatch        = 0;
+    gAPMailBatchRestart = 0;
+    gAPMailBatchNamed   = 0;
+    gAPMailBatchChatted = 0;
+    gAPMailBatchGonged  = 0;
+    gAPMailBatchQuiet   = 0;
+    gAPMailBatchRevive  = 0;
+    gAPMailBatchSenderReads = 0;
+    gAPMailBatchMixed   = false;
+    gAPMailNamesHead    = "";
+    gAPMailNamesLast    = "";
+}
+
+void APMailboxItemDone(int itemId = -1, int senderSlot = -1)
+{
+    gAPMailPrevSender = senderSlot;
+    int result = APLiveApplyItem(itemId);
+    if (result > 0) { gAPMailApplied++; }
+    if (result == 0) { gAPMailRestart++; }
+    if (result < 0) { gAPMailOther++; }
+    // An own item the check toast already named ("Found your X") stays out of
+    // the "Received" notice and chat; only its restart / revive note remains.
+    bool quiet = APTakeGongedOwnItem(itemId);
+    if (quiet == true)
+    {
+        gAPMailBatchGonged++;
+        gAPMailBatchQuiet++;
+        trQuestVarSet("APMailQuiet", trQuestVarGet("APMailQuiet") + 1);
+    }
+    else
+    {
+        if (gAPMailBatch == gAPMailBatchQuiet) { gAPMailBatchSlot = senderSlot; }
+        if (senderSlot != gAPMailBatchSlot) { gAPMailBatchMixed = true; }
+        if (senderSlot < 0) { gAPMailBatchMixed = true; }
+    }
+    gAPMailBatch++;
+    if (result == 0) { gAPMailBatchRestart++; }
+    if (result == 2) { gAPMailBatchRevive++; }
+    string name = APMailItemName(itemId);
+    if (quiet == true) { name = ""; }
+    if (name != "")
+    {
+        gAPMailBatchNamed++;
+        if (gAPMailBatchNamed <= cAPMailNamesShown)
+        {
+            if (gAPMailNamesLast != "")
+            {
+                if (gAPMailNamesHead == "") { gAPMailNamesHead = gAPMailNamesLast; }
+                else { gAPMailNamesHead = gAPMailNamesHead + APMailWhite(", ") + gAPMailNamesLast; }
+            }
+            gAPMailNamesLast = APMailItemText(itemId);
+        }
+        if (gAPMailBatchChatted < cAPMailChatLines)
+        {
+            gAPMailBatchChatted++;
+            string chatLine = APMailWhite("Received ") + APMailItemText(itemId);
+            string senderName = APMailSenderName(senderSlot);
+            if (senderName != "") { chatLine = chatLine + APMailSenderText(senderName); }
+            string chatTail = ".";
+            if (result == 0) { chatTail = " (restart the mission to apply it)."; }
+            if (result == 2) { chatTail = " (arrives when your hero is revived)."; }
+            trChatSend(0, chatLine + APMailWhite(chatTail));
+        }
+    }
+    trQuestVarSet("APMailLastItem", itemId);
+    trQuestVarSet("APMailLastSender", senderSlot);
+    trQuestVarSet("APMailApplied", gAPMailApplied);
+    trQuestVarSet("APMailRestart", gAPMailRestart);
+    gAPMailKnown = gAPMailProbe;
+    trQuestVarSet("APMailKnown", gAPMailKnown);
+    gAPMailPhase = 0;
+    APMailboxProbe();
+}
+
+void APMailboxDigitsStart(int phase = 1)
+{
+    gAPMailPhase    = phase;
+    gAPMailPlace    = 0;
+    gAPMailPlaceVal = 1;
+    gAPMailDigit    = 0;
+    gAPMailValue    = 0;
+    gAPMailScans    = 0;
+    APMailboxProbe();
+}
+
+// Full read of the sender's slot digits, while this batch has reads left.
+void APMailboxReadSender()
+{
+    if (gAPMailBatchSenderReads >= cAPMailSenderReads) { APMailboxItemDone(gAPMailItemValue, -1); return; }
+    gAPMailBatchSenderReads++;
+    trQuestVarSet("APMailSenderReads", trQuestVarGet("APMailSenderReads") + 1);
+    APMailboxDigitsStart(3);
+}
+
+// The item id is read; now its sender (an older aom_state.xs has no senders).
+void APMailboxItemRead(int itemId = -1)
+{
+    gAPMailItemValue = itemId;
+    int senderDigits = trQuestVarGet("APMailSenderDigits");
+    if (senderDigits <= 0) { APMailboxItemDone(itemId, -1); return; }
+    if (gAPMailPrevSender < 0) { APMailboxReadSender(); return; }
+    gAPMailPhase = 2;
+    gAPMailFlag  = 0;
+    gAPMailScans = 0;
+    APMailboxProbe();
+}
+
+void APMailboxSoundDone(int eventID = -1)
+{
+    if (eventID != gAPMailEventId) { return; }
+    int elapsed = xsGetTimeMS() - gAPMailStartMs;
+    gAPMailBusy = false;
+    trQuestVarSet("APMailLastMs", elapsed);
+    bool present = (elapsed >= 250);
+    if (gAPMailPhase == 0)
+    {
+        if (present == false)
+        {
+            // End of the chain: one notice per batch, not one per item.
+            int total = gAPMailApplied + gAPMailRestart + gAPMailOther;
+            if (total > gAPMailShown) { APMailboxNotice(); }
+            return;
+        }
+        APMailboxDigitsStart(1);
+        return;
+    }
+    if (gAPMailPhase == 2)
+    {
+        // Only a present flag is trusted: _x0 = same sender as the count
+        // before, _x1 = another one.  Neither (a pause) is retried, then read.
+        if (present == true)
+        {
+            if (gAPMailFlag == 0) { APMailboxItemDone(gAPMailItemValue, gAPMailPrevSender); return; }
+            APMailboxReadSender();
+            return;
+        }
+        if (gAPMailFlag == 0) { gAPMailFlag = 1; APMailboxProbe(); return; }
+        gAPMailFlag = 0;
+        gAPMailScans++;
+        if (gAPMailScans >= 3) { APMailboxReadSender(); return; }
+        APMailboxProbe();
+        return;
+    }
+    int places = cAPMailDigits;
+    if (gAPMailPhase == 3) { places = trQuestVarGet("APMailSenderDigits"); }
+    if (present == true)
+    {
+        gAPMailValue = gAPMailValue + gAPMailDigit * gAPMailPlaceVal;
+        gAPMailPlace++;
+        gAPMailPlaceVal = gAPMailPlaceVal * 10;
+        gAPMailDigit = 0;
+        gAPMailScans = 0;
+        if (gAPMailPlace >= places)
+        {
+            if (gAPMailPhase == 1) { APMailboxItemRead(gAPMailValue); return; }
+            APMailboxItemDone(gAPMailItemValue, gAPMailValue);
+            return;
+        }
+        APMailboxProbe();
+        return;
+    }
+    gAPMailDigit++;
+    if (gAPMailDigit > 9)
+    {
+        // No digit file at this place: a pause hid it (scan again) or the
+        // client sent none (older client, or an id with too many digits).
+        gAPMailDigit = 0;
+        gAPMailScans++;
+        if (gAPMailScans >= 3)
+        {
+            if (gAPMailPhase == 1) { APMailboxItemDone(-1, -1); return; }
+            APMailboxItemDone(gAPMailItemValue, -1);
+            return;
+        }
+    }
+    APMailboxProbe();
+}
+
+// Enabled at the end of scenario activation; waits for APApplyItems so a live
+// item is never appended to gAPItems before APInitItems rebuilds it.
+rule APItemMailboxPoll
+minInterval 10
+inactive
+{
+    if (gAPItemsApplied == false) { return; }
+    // XS mis-parses arithmetic inside a && condition (Error 0308), so the
+    // elapsed time is computed first.
+    int sinceStart = xsGetTimeMS() - gAPMailStartMs;
+    if ((gAPMailBusy == true) && (sinceStart < 15000)) { return; }
+    if (gAPMailKnown < 0)
+    {
+        int loadedCount = trQuestVarGet("APItemsAtLoad");
+        gAPMailKnown = loadedCount;
+        int loadedSender = trQuestVarGet("APLastSender");
+        gAPMailPrevSender = loadedSender;
+    }
+    APMailboxProbe();
 }
 
 // -----------------------------------------------------------------------
@@ -5723,7 +6636,21 @@ inactive
     trForbidProtounit(1, "Ajax");
     trForbidProtounit(1, "Chiron");
 
-    if (gAPAgeCap < 1)
+    // Only the next age may be open, as in an unmodded game: the Town Center
+    // offers every age-up tech from one button, and APApplyMinorGodSelection
+    // opens every tier up to the cap at load, which left the choices of ages
+    // two and three ahead obtainable (measured).  Reaching an age makes the engine open the next
+    // tier; above the cap it is closed again here on the same tick.  Needs the
+    // tier choices of a new enough aom_state.xs; older ones keep the plain cap.
+    int lockAbove = gAPAgeCap;
+    if (trQuestVarGet("APLiveUnlocks") >= 1)
+    {
+        int nextAge = kbPlayerGetAge(1) + 1;
+        if (nextAge < lockAbove) { lockAbove = nextAge; }
+        if (nextAge <= gAPAgeCap) { APOpenAgeTier(nextAge); }
+    }
+
+    if (lockAbove < 1)
     {
         trTechSetStatus(1, kbTechGetID("ClassicalAgeGreek"),      0);
         trTechSetStatus(1, kbTechGetID("ClassicalAgeAthena"),     0);
@@ -5757,7 +6684,7 @@ inactive
         trTechSetStatus(1, kbTechGetID("ClassicalAgeMalinalxochitl"), 0);
     }
 
-    if (gAPAgeCap < 2)
+    if (lockAbove < 2)
     {
         trTechSetStatus(1, kbTechGetID("HeroicAgeGreek"),     0);
         trTechSetStatus(1, kbTechGetID("HeroicAgeApollo"),    0);
@@ -5791,7 +6718,7 @@ inactive
         trTechSetStatus(1, kbTechGetID("HeroicAgeCoyolxauhqui"),0);
     }
 
-    if (gAPAgeCap < 3)
+    if (lockAbove < 3)
     {
         trTechSetStatus(1, kbTechGetID("MythicAgeGreek"),      0);
         trTechSetStatus(1, kbTechGetID("MythicAgeHera"),       0);
@@ -5846,22 +6773,35 @@ minInterval 1
 inactive
 {
     int secretsTech = kbTechGetID("SecretsOfTheTitans");
+    // As in an unmodded game the Titan Age also needs the Mythic Age: before
+    // it, holding the unlock must not make Secrets of the Titans researchable.
+    int titanAge = kbPlayerGetAge(1);
+    bool titanOpen = gAPHasTitanForCiv;
+    if (titanAge < 3) { titanOpen = false; }
+    // Once researched (or while being researched) the tech is left alone:
+    // resetting it to obtainable would let it be researched again.
+    bool titanTaken = false;
+    if (secretsTech > 0)
+    {
+        if (trTechStatusActive(1, secretsTech) == true) { titanTaken = true; }
+        if (trTechStatusResearching(1, secretsTech) == true) { titanTaken = true; }
+    }
 
-    if (gAPHasTitanForCiv == true)
+    if (titanOpen == true)
     {
         // Player earned the Titan unlock for this civ.  Actively enable BOTH
         // the TitanGate proto and the SecretsOfTheTitans tech every tick, so
         // even scenarios whose editor never cleared them from the forbidden
         // list still allow titans.
         trUnforbidProtounit(1, "TitanGate");
-        if (secretsTech > 0) { trTechSetStatus(1, secretsTech, 1); }   // 1 = obtainable
+        if ((secretsTech > 0) && (titanTaken == false)) { trTechSetStatus(1, secretsTech, 1); }   // 1 = obtainable
     }
     else
     {
-        // No Titan item for this civ â€" keep both the proto and the tech
-        // suppressed every tick.
+        // No Titan item for this civ, or not in the Mythic Age yet: keep both
+        // the proto and the tech suppressed every tick.
         trForbidProtounit(1, "TitanGate");
-        if (secretsTech > 0) { trTechSetStatus(1, secretsTech, 0); }   // 0 = unobtainable
+        if ((secretsTech > 0) && (titanTaken == false)) { trTechSetStatus(1, secretsTech, 0); }   // 0 = unobtainable
     }
 }
 
@@ -5976,6 +6916,7 @@ inactive
         // again later.  Useful when nothing is built yet (Deconstruction)
         // or there are no military units (Bolt / Traitor).
         APTrapPushBack(trapType);
+        if (gAPTrapPending == false) { APTrapScheduleNext(false); }
     }
 }
 
@@ -6007,6 +6948,79 @@ void APGrantRandGP(string powerName = "", int count = 0, int cooldown = 45)
     trGodPowerEnableBlocking(false);
     trGodPowerGrant(1, powerName, count, cooldown, true, true);
     trGodPowerEnableBlocking(true);
+}
+
+// Power granted by whichever Classical (tier 1) / Heroic (tier 2) minor-god
+// tech is active, per techtree.xml, so it follows random major/minor gods.
+string APActiveMinorGodPower(int tier = 1)
+{
+    if (tier == 1)
+    {
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeAthena")))         { return "Restoration"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeHermes")))         { return "CeaseFire"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeAres")))           { return "Pestilence"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgePan")))            { return "ArcadianMeadow"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeAnubis")))         { return "PlagueOfSerpents"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeBast")))           { return "Eclipse"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgePtah")))           { return "ShiftingSands"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeFreyja")))         { return "ForestFire"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeForseti")))        { return "HealingSpring"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeHeimdall")))       { return "Undermine"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeUllr")))           { return "AsgardianBastion"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgePrometheus")))     { return "Valor"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeOceanus")))        { return "Carnivora"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeLeto")))           { return "SpiderLair"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeXuannu")))         { return "Vanish"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeChiyou")))         { return "LightningWeapons"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeHoutu")))          { return "EarthWall"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeInariOkami")))     { return "Swampland"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeAmeNoUzume")))     { return "Goshinboku"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeMinakatatomi")))   { return "ShrineOfTheHunt"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeHuehuecoyotl")))   { return "Lullaby"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgePatecatl")))       { return "AgaveBloom"; }
+        if (trTechStatusActive(1, kbTechGetID("ClassicalAgeMalinalxochitl"))) { return "Infestation"; }
+    }
+    if (tier == 2)
+    {
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeDionysus")))          { return "Bronze"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeApollo")))            { return "UnderworldPassage"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeAphrodite")))         { return "Curse"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeHestia")))            { return "CommunalHearth"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeSekhmet")))           { return "Citadel"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeSobek")))             { return "LocustSwarm"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeNephthys")))          { return "Ancestors"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeBragi")))             { return "FlamingWeapons"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeSkadi")))             { return "Frost"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeNjord")))             { return "WalkingWoods"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeAegir")))             { return "Tempest"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeHyperion")))          { return "Chaos"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeTheia")))             { return "HesperidesTree"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeRheia")))             { return "Traitor"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeGoumang")))           { return "ForestProtection"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeNuba")))              { return "DroughtLand"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeRushou")))            { return "VenomBeast"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeHachiman")))          { return "Shogun"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeRaijin")))            { return "ThunderBurst"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeFujin")))             { return "SmitingGust"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeItzpapalotl")))       { return "Purge"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeCoatlicue")))         { return "EarthMonster"; }
+        if (trTechStatusActive(1, kbTechGetID("HeroicAgeCoyolxauhqui")))      { return "Starfall"; }
+    }
+    return "";
+}
+
+// NA 12 starts in Mythic: 1s in, top up the Classical and Heroic minor-god
+// powers with 2 extra charges each.
+rule APNA12ExtraGodPowers
+highFrequency
+inactive
+{
+    if (xsGetTime() < 1) { return; }
+    string _cp = APActiveMinorGodPower(1);
+    string _hp = APActiveMinorGodPower(2);
+    if (_cp != "") { trGodPowerAddExtraFreeCharges(1, _cp, 2); }
+    if (_hp != "") { trGodPowerAddExtraFreeCharges(1, _hp, 2); }
+    xsDisableSelf();
 }
 
 // APRandGP1..4 â€" four near-identical rules, one per age tier.  Each waits
@@ -6081,7 +7095,8 @@ inactive
 // items HAVE been received are left untouched so the game's natural civ /
 // age / minor-god prerequisites still gate them â€" using trUnforbidProtounit
 // here would bypass those prereqs (e.g. let Thor train Fire Giants without
-// Hel, or train Nemean Lions without Aphrodite).
+// Hel, or train Nemean Lions without Aphrodite).  A unit whose item arrives
+// mid-mission is unforbidden only once a tech that enables it is active.
 // APForbidItemGatedUnits() is generated into aom_state.xs by the client.
 // -----------------------------------------------------------------------
 // APReapplyUnitUnlocks â€" watcher that periodically re-applies unit-unlock
@@ -6091,5 +7106,5 @@ rule APReapplyUnitUnlocks
 minInterval 5
 inactive
 {
-    APForbidItemGatedUnits();
+    APApplyUnitGates();
 }

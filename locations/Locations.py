@@ -2324,12 +2324,31 @@ SHOP_TIER_CONFIGS = [
 # now has a PSI button — Shop A's HINT_1 is PSI; HINT_2..N are mission hints.
 PROGRESSIVE_INFO_TIERS: tuple = ("A", "B", "C", "D")
 
+# Shop sizing.  SHOP_TIER_CONFIGS / ITEMS_PER_SHOP are the full-size layout,
+# used as-is from SHOP_FULL_SCALE_GEMS gems up (the 3 FotT campaigns).  Fewer
+# gems shrink item buttons, items and mission hints by gems / that.  Seeds at
+# or under SMALL_SEED_MAX_GEMS get no Shop E, free Progressive Shop Info, and
+# exactly one A-D button per gem (padded with item buttons, up to
+# SHOP_EXTRA_ITEM_SLOTS more per tier).  Shops B/C/D open SHOP_WINS_PER_TIER
+# wins apart at SHOP_FULL_SCALE_WINS non-Final wins and closer below that.
+# Keep SHOP_WINS_PER_TIER <= 6: a new shop must open at most 6 wins after the
+# previous one.
+SHOP_FULL_SCALE_GEMS  = 30
+SHOP_FULL_SCALE_WINS  = 30
+SHOP_WINS_PER_TIER    = 4
+SMALL_SEED_MAX_GEMS   = 21
+SHOP_EXTRA_ITEM_SLOTS = {"A": 2, "B": 2, "C": 1, "D": 1}
+
 # Slot order — matches APShopSlotFromIndex in archipelago.xs (1-indexed).
 # Concatenates all item slots first, then all hint slots.  Editing this list
-# REQUIRES updating the XS dispatch function in lock-step.
+# REQUIRES updating the XS dispatch function in lock-step.  The extra item
+# slots are appended last so the XS indices of the original 24 don't move
+# (the in-game shop is retired; the XS side only knows those 24).
 SHOP_SLOT_ORDER: list[str] = (
     [f"{t}_ITEM_{i}" for t, _, obs, _ in SHOP_TIER_CONFIGS for i in range(1, obs+1)] +
-    [f"{t}_HINT_{i}" for t, _, _, hobs in SHOP_TIER_CONFIGS for i in range(1, hobs+1)]
+    [f"{t}_HINT_{i}" for t, _, _, hobs in SHOP_TIER_CONFIGS for i in range(1, hobs+1)] +
+    [f"{t}_ITEM_{i}" for t, _, obs, _ in SHOP_TIER_CONFIGS
+     for i in range(obs + 1, obs + SHOP_EXTRA_ITEM_SLOTS[t] + 1)]
 )
 # UNUSED: comment claims GameClient.py uses it but no caller exists. Kept (commented).
 # # Reverse map: slot string ("A_ITEM_3") → 1-based index.  Consumed by GameClient.py

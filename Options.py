@@ -47,7 +47,7 @@
 
 from dataclasses import dataclass
 
-from Options import Choice, PerGameCommonOptions, Range, StartInventoryPool, Toggle, Visibility
+from Options import Choice, DefaultOnToggle, PerGameCommonOptions, Range, StartInventoryPool, Toggle, Visibility
 
 
 # ################
@@ -146,25 +146,14 @@ class GemShop(Toggle):
 
     When enabled: beating scenarios earns Gems (currency). Spend them in the shop to receive items and hints.
     Gem Shop is accessible from the AoM AP Launcher window.
+    Shop A is open from the start. Shops B, C and D open every 4 wins (sooner on smaller seeds), or early once the open shops are down to their last item.
+    Shops are smaller on seeds with fewer scenarios than the 3 Fall of the Trident campaigns. Seeds with 21 or fewer scenarios have one shop button per Gem and no Shop E.
 
     When disabled: victories award random multiworld items instead of Gems and you can't enter the shop.
     """
     internal_name = "gem_shop"
     display_name = "Gem Shop"
     default = 1
-
-
-class WinsToOpenShop(Range):
-    """
-    Number of scenario victories required to open each additional shop tier (only used when Gem Shop is enabled).
-    Shop A is always open. Shop B opens after this many wins. Shop C opens after 2x wins. Shop D opens after 3x wins.
-    Set to 0 to open all shops immediately.
-    """
-    internal_name = "wins_to_open_shop"
-    display_name  = "Wins to Open Shop"
-    range_start   = 0
-    range_end     = 10
-    default       = 4
 
 
 class MaxProgressionItemsInEachShop(Range):
@@ -179,6 +168,25 @@ class MaxProgressionItemsInEachShop(Range):
     display_name  = "Max Progression Items In Each Shop"
     range_start   = 0
     range_end     = 15
+    default       = 0
+
+
+class HintsInShop(DefaultOnToggle):
+    """
+    Include Mission Hint buttons in the Gem Shop.
+    """
+    internal_name = "hints_in_shop"
+    display_name  = "Hints In Shop"
+
+
+class StartingShopInfo(Range):
+    """
+    Start with this many Progressive Shop Info upgrades (Better Shop Information).
+    """
+    internal_name = "starting_shop_info"
+    display_name  = "Starting Shop Info"
+    range_start   = 0
+    range_end     = 4
     default       = 0
 
 
@@ -217,7 +225,7 @@ Arkantos:
 
 Ajax:
   - Ajax Stunning Blow         (shield bash stuns the target for 10 seconds)
-  - Ajax Smiting Strikes       (melee attacks temporarily reduce target's max HP)
+  - Ajax Shrink Strike         (melee attacks reduce the target's max HP and shrink it)
   - Ajax Shield Bash AOE       (shield bash hits a wide area)
 
 Chiron:
@@ -226,12 +234,12 @@ Chiron:
   - Chiron Shotgun Special     (special shot fires a ton of extra arrows)
 
 Amanra:
-  - Amanra Whirlwind Throw     (leap attack sends targets flying)
+  - Amanra Shockwave Jump      (leap attack sends targets flying)
   - Amanra Army of the Dead    (enemies slain by Amanra are reincarnated as allied minions)
   - Amanra Divine Smite        (melee attacks deal +5 divine damage)
 
 Odysseus:
-  - Odysseus Entangling Shot   (special shot snares the targets' movement for 10 seconds)
+  - Odysseus Entangling Shot   (special shot stuns the target for 5 seconds)
   - Odysseus Swift Escape      (ranged attacks cripple the target's speed)
   - Odysseus Perfect Accuracy  (ranged attacks never miss)
 
@@ -438,6 +446,16 @@ Roughly doubles locations and items in your world.
     default = 0
 
 
+class IndividualLocationLogic(DefaultOnToggle):
+    """Give individual checks inside a scenario their own, looser logic.
+
+When enabled, easy checks (early objectives, nearby relics) can be in logic before you meet the requirements to win the scenario.
+When disabled, every check in a scenario is in logic only once the whole scenario is.
+"""
+    internal_name = "individual_location_logic"
+    display_name  = "Individual Location Logic"
+
+
 class OptionalObjectivesAreLocations(Toggle):
     """Turn each scenario's optional (secondary) objectives into Archipelago locations.
     """
@@ -496,15 +514,17 @@ class AomOptions(PerGameCommonOptions):
     start_inventory_from_pool:          StartInventoryPool
     # goal:                             Goal  # hidden from players; uncomment to re-expose
     gem_shop:                           GemShop
-    wins_to_open_shop:                  WinsToOpenShop
     max_progression_items_in_each_shop: MaxProgressionItemsInEachShop
-    fott_greek_campaign:                FottGreekCampaign
+    hints_in_shop:                      HintsInShop
+    starting_shop_info:                 StartingShopInfo
+    fott_greek_campaign:               FottGreekCampaign
     fott_egyptian_campaign:             FottEgyptianCampaign
     fott_norse_campaign:                FottNorseCampaign
     new_atlantis_campaign:              NewAtlantis
     golden_gift_campaign:               GoldenGift
     pillars_of_the_gods:                PillarsOfTheGods
     relicsanity:                        Relicsanity
+    individual_location_logic:          IndividualLocationLogic
     optional_objectives_are_locations:  OptionalObjectivesAreLocations
     exclude_scenario_30:                ExcludeScenario30
     gems_as_filler:                     GemsAsFiller

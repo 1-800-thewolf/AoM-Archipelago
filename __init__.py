@@ -166,14 +166,16 @@ from .Options import (Random_Major_Gods, ForceDifferentGod, ExtraFinalMissionAge
     GoldenGift,
     PillarsOfTheGods,
     Relicsanity,
+    IndividualLocationLogic,
     OptionalObjectivesAreLocations,
     ExcludeScenario30,
     GemsAsFiller,
     LargestStartingHumanArmySize,
     LargestStartingMythUnitArmySize,
     GemShop,
-    WinsToOpenShop,
     MaxProgressionItemsInEachShop,
+    HintsInShop,
+    StartingShopInfo,
     LocalFillerFrequency,
     FottGreekCampaign,
     FottEgyptianCampaign,
@@ -196,8 +198,9 @@ class aomWebWorld(WebWorld):
     option_groups = [
         OptionGroup("Shop", [
             GemShop,
-            WinsToOpenShop,
             MaxProgressionItemsInEachShop,
+            HintsInShop,
+            StartingShopInfo,
         ]),
         OptionGroup("Campaigns", [
             FottGreekCampaign,
@@ -208,6 +211,7 @@ class aomWebWorld(WebWorld):
             # HOTFIX: PillarsOfTheGods hidden (Visibility.none) until fully
             # wired — restore here when ready.
             Relicsanity,
+            IndividualLocationLogic,
             # HOTFIX: OptionalObjectivesAreLocations hidden (Visibility.none)
             # until ready — restore here when it ships.
             ExcludeScenario30,
@@ -301,6 +305,10 @@ def _civ_of_god(god: int) -> frozenset:
     if god in _JAPANESE_GODS:  return _JAPANESE_GODS
     if god in _AZTEC_GODS:     return _AZTEC_GODS
     return _NORSE_GODS
+
+def _round_half_up(x: float) -> int:
+    """Round a non-negative float to the nearest int, .5 up (round() is banker's)."""
+    return int(x + 0.5)
 
 def _civ_of_god_name(god: int) -> str:
     """Return the civilization label ("Greek"/"Egyptian"/"Norse"/"Atlantean"/"Chinese"/"Japanese"/"Aztec")
@@ -542,6 +550,23 @@ _VANILLA_MINOR_GOD_TECHS: dict[int, list] = {
 }
 
 
+def _fill_missing_floor_minor_gods(minor_god_full: dict, god_assignments: dict) -> dict:
+    """Gives every floor tier (tier <= the scenario's starting age) a minor god.
+    _VANILLA_MINOR_GOD_TECHS has no Heroic entry for scenario 6, so that tier
+    got none and the player started a whole age low (Classical) with no way up
+    (seen in-game).  Option A is used, as for above-floor tiers in vanilla mode.
+    The client also runs this on the slot data of seeds generated before it."""
+    for scenario_id, vanilla_god in _VANILLA_GODS.items():
+        god_id = god_assignments.get(scenario_id, vanilla_god)
+        for tier in range(1, _SCENARIO_STARTING_AGE.get(scenario_id, 0) + 1):
+            options = _MINOR_GOD_TECHS.get((god_id, tier), [])
+            tiers = minor_god_full.get(scenario_id, {})
+            if len(options) >= 2 and tier not in tiers:
+                tiers[tier] = [options[0], options[1], True]
+                minor_god_full[scenario_id] = tiers
+    return minor_god_full
+
+
 # ---------------------------------------------------------------------------
 # Scenario-key bundling — sphere-1 scenarios (no logical requirements) per
 # campaign. Used to seed the precollected starter bundle so the player
@@ -552,7 +577,7 @@ _SPHERE_ONE_BY_CAMPAIGN: dict[str, list[int]] = {
     "FOTT_EGYPTIAN": [11, 16],
     "FOTT_NORSE":    [25, 29],
     "FOTT_FINAL":    [],
-    "NEW_ATLANTIS":  [506, 507],
+    "NEW_ATLANTIS":  [506],
     "GOLDEN_GIFT":   [604],
 }
 
@@ -782,30 +807,10 @@ class aomWorld(World):
         else:
             self.effective_excluded_civs = frozenset(self.excluded_civs)
         self.minor_god_assignments: dict[int, list] = self._generate_minor_god_assignments()
-        self.minor_god_full: dict[int, dict]        = self._generate_minor_god_full()
+        self.minor_god_full: dict[int, dict]        = _fill_missing_floor_minor_gods(
+            self._generate_minor_god_full(), self.god_assignments)
         self.archaic_forbids: dict[int, list]       = self._generate_archaic_forbids()
-        # Shop generation (only when gem_shop is enabled)
         self.gem_shop_enabled: bool = bool(self.options.gem_shop.value)
-        if self.gem_shop_enabled:
-            self.shop_obelisk_assignments, self.shop_progression_slots, self.shop_filler_only = (
-                self._generate_shop_assignments()
-            )
-            # Pre-pick the EXCLUDED shop slots here (rather than lazily in Rules.py)
-            # so create_items can size useful capacity correctly.  EXCLUDED slots
-            # accept only filler/trap, so they shrink the useful-pool ceiling
-            # alongside strict filler-only slots.
-            from .locations.Locations import ALL_SHOP_ITEM_IDS as _ALL_SHOP_IDS
-            _all_prog = set()
-            for _ids in self.shop_progression_slots.values():
-                _all_prog.update(_ids)
-            _excludable = [lid for lid in _ALL_SHOP_IDS if lid not in _all_prog]
-            self.random.shuffle(_excludable)
-            self.shop_excluded_ids: set[int] = set(_excludable[: self.random.randint(8, 11)])
-        else:
-            self.shop_obelisk_assignments = {}
-            self.shop_progression_slots   = {}
-            self.shop_filler_only         = set()
-            self.shop_excluded_ids: set[int] = set()
 
         # Relicsanity flag — read once so Regions/Rules/create_items can branch on it.
         self.relicsanity_enabled: bool = bool(self.options.relicsanity.value)
@@ -890,6 +895,74 @@ class aomWorld(World):
                 self.excluded_scenarios.add(_ScenData.FOTT_30.global_number)
             else:
                 self.filler_only_scenarios.add(_ScenData.FOTT_30.global_number)
+
+        # Shop generation.  Sized by the seed's gem count, so it runs after the
+        # campaign / scenario exclusions.  Everything before
+        # _generate_shop_assignments is option-only (no RNG draws).
+        # Gems: one per Victory that place_gems locks a Gem onto.
+        self.shop_gem_count: int = sum(
+            1 for s in _ScenData
+            if s != _ScenData.FOTT_32
+            and s.campaign not in self.disabled_campaigns
+            and s.global_number not in self.excluded_scenarios
+            and s.global_number not in self.filler_only_scenarios
+        )
+        self.shop_small_seed: bool = self.shop_gem_count <= Locations.SMALL_SEED_MAX_GEMS
+        self.shop_scale: float = min(1.0, self.shop_gem_count / Locations.SHOP_FULL_SCALE_GEMS)
+        self.wins_to_open_shop_eff: int = self._effective_wins_to_open_shop()
+
+        # Starting Progressive Shop Info (option + start_inventory_from_pool +
+        # start_inventory, capped at 4) removes that many Better Shop
+        # Information buttons, last shop first.  Small seeds get 1-3 free
+        # levels as a floor.  PSI never lives in itempool
+        # (place_progressive_shop_info locks it), so the from_pool entry is
+        # popped and precollected in create_items, like Gems.
+        self.removed_shop_slots: set[str] = set()
+        self.starting_psi_to_precollect: int = 0
+        self.active_psi_tiers: list[str] = list(Locations.PROGRESSIVE_INFO_TIERS)
+        self.shop_layout: dict[str, tuple[int, int]] = {}
+        self.shop_active_item_ids: list[int] = []
+        if self.gem_shop_enabled:
+            _psi_name = Items.aomItemData.PROGRESSIVE_SHOP_INFO.item_name
+            _opt_psi  = int(self.options.starting_shop_info.value)
+            _pool_psi = 0
+            sifp = getattr(self.options, "start_inventory_from_pool", None)
+            sifp_val = getattr(sifp, "value", None) if sifp else None
+            if isinstance(sifp_val, dict):
+                _pool_psi = int(sifp_val.pop(_psi_name, 0) or 0)
+            _si_psi = int(self.options.start_inventory.value.get(_psi_name, 0) or 0)
+            _free_psi = 0
+            if self.shop_small_seed:
+                _free_psi = min(3, 1 + (Locations.SMALL_SEED_MAX_GEMS - self.shop_gem_count) // 4)
+            n_psi = min(len(self.active_psi_tiers), max(_free_psi, _opt_psi + _pool_psi + _si_psi))
+            self.starting_psi_to_precollect = max(0, n_psi - _si_psi)
+            removed_psi_tiers = list(reversed(self.active_psi_tiers))[:n_psi]
+            self.active_psi_tiers = [t for t in self.active_psi_tiers
+                                     if t not in removed_psi_tiers]
+            self.removed_shop_slots.update(f"{t}_HINT_1" for t in removed_psi_tiers)
+
+            self.shop_layout = self._plan_shop_layout()
+            self.shop_obelisk_assignments, self.shop_progression_slots, self.shop_filler_only = (
+                self._generate_shop_assignments()
+            )
+            # Pre-pick the EXCLUDED shop slots here (rather than lazily in Rules.py)
+            # so create_items can size useful capacity correctly.  EXCLUDED slots
+            # accept only filler/trap, so they shrink the useful-pool ceiling
+            # alongside strict filler-only slots.
+            _all_prog = set()
+            for _ids in self.shop_progression_slots.values():
+                _all_prog.update(_ids)
+            _excludable = [lid for lid in self.shop_active_item_ids if lid not in _all_prog]
+            self.random.shuffle(_excludable)
+            _s = self.shop_scale
+            self.shop_excluded_ids: set[int] = set(
+                _excludable[: self.random.randint(_round_half_up(8 * _s), _round_half_up(11 * _s))]
+            )
+        else:
+            self.shop_obelisk_assignments = {}
+            self.shop_progression_slots   = {}
+            self.shop_filler_only         = set()
+            self.shop_excluded_ids: set[int] = set()
 
         # Multiworld-size point-threshold scale: eases per-scenario point gates
         # in large asyncs (where filler point items are spread thin) while
@@ -982,6 +1055,9 @@ class aomWorld(World):
         # disabled_campaigns are settled.
         self._generate_shop_e()
 
+    def shop_ad_cost(self) -> int:
+        """Gems needed to buy every remaining A-D button (Shop E unlock)."""
+        return len(Locations.SHOP_SLOT_ORDER) - len(self.removed_shop_slots)
 
     def _generate_shop_e(self) -> None:
         """Generate Shop E deck composition and gem-budget gate.
@@ -1005,8 +1081,9 @@ class aomWorld(World):
         any deck draw from `small`, so useful cards always land near the top.
 
         Gem-budget gate: gems_in_pool >= cost(A-D) + cost(E).  When the gate
-        fails, Shop E stays disabled — no locations registered, no items added,
-        no UI tab.
+        fails, or on a small seed (whose A-D buttons already match its gems),
+        Shop E stays disabled — no locations registered, no items added, no UI
+        tab.  hints_in_shop off replaces the hint cards with filler.
         """
         # Attributes always defined so downstream code can branch cleanly.
         self.shop_e_enabled: bool                  = False
@@ -1016,34 +1093,24 @@ class aomWorld(World):
         self.shop_e_hint_ids:   set[int]           = set()
         self.shop_e_filler_ids: set[int]           = set()
 
-        if not self.gem_shop_enabled:
+        if not self.gem_shop_enabled or self.shop_small_seed:
             return
 
         from .locations.Locations import (
             SHOP_E_LOCATION_IDS, SHOP_E_DECK_COUNT,
             SHOP_E_DEFAULT_DECK_DEPTH, SHOP_E_MAX_DECK_DEPTH,
-            ALL_SHOP_ITEM_IDS, ALL_PROGRESSIVE_INFO_IDS,
         )
-        from .locations.Scenarios import aomScenarioData
-        from .locations.Campaigns import aomCampaignData as _C
 
         # ---- Gem budget --------------------------------------------------
-        # Gems = 1 per active scenario victory except FOTT_32 (which is the goal).
-        active_scenarios = [
-            s for s in aomScenarioData
-            if s.campaign not in self.disabled_campaigns
-            and not (s.campaign == _C.FOTT_FINAL and s.global_number == 32)
-        ]
-        gems_in_pool = len(active_scenarios)
+        gems_in_pool = self.shop_gem_count
 
-        # A-D buyable buttons:
-        #   A = 6 items + 2 mission hints                     = 8
+        # A-D buyable buttons at full size (before removed_shop_slots):
+        #   A = 6 items + 1 PSI + 2 mission hints              = 9
         #   B = 4 items + 1 PSI + 2 mission hints              = 7
         #   C = 3 items + 1 PSI + 1 mission hint               = 5
         #   D = 2 items + 1 PSI                                = 3
-        # Total = 23.  Shop E unlocks at >= 24 gems (i.e. >= 1 excess).
-        from .locations.Locations import SHOP_SLOT_ORDER
-        ad_cost = len(SHOP_SLOT_ORDER)
+        # Total = 24, minus scaling / starting-info / hints_in_shop removals.
+        ad_cost = self.shop_ad_cost()
         excess  = gems_in_pool - ad_cost
         if excess < 1:
             return
@@ -1071,6 +1138,8 @@ class aomWorld(World):
         # is small.
         useful_count = SHOP_E_DECK_COUNT                                    # 4
         hint_count   = max(0, min(SHOP_E_DECK_COUNT, total_cards - useful_count))
+        if not bool(self.options.hints_in_shop.value):
+            hint_count = 0
         filler_count = max(0, total_cards - useful_count - hint_count)
 
         ids = list(SHOP_E_LOCATION_IDS[:total_cards])
@@ -1124,10 +1193,68 @@ class aomWorld(World):
         self.shop_e_card_kind = kind_map
 
 
+    def _effective_wins_to_open_shop(self) -> int:
+        """Wins between shop openings: SHOP_WINS_PER_TIER on a
+        SHOP_FULL_SCALE_WINS-win seed, scaled down on smaller seeds and capped
+        so Shop D (3x) is always reachable in logic."""
+        n = Locations.SHOP_WINS_PER_TIER
+        from .locations.Scenarios import aomScenarioData
+        from .locations.Campaigns import aomCampaignData
+        wins = sum(
+            1 for s in aomScenarioData
+            if s.campaign not in self.disabled_campaigns
+            and s.campaign != aomCampaignData.FOTT_FINAL
+            and s.global_number not in self.excluded_scenarios
+        )
+        if wins < Locations.SHOP_FULL_SCALE_WINS:
+            n = min(n, _round_half_up(n * wins / Locations.SHOP_FULL_SCALE_WINS))
+        return max(1, min(n, wins // 3))
+
+    def _plan_shop_layout(self) -> dict[str, tuple[int, int]]:
+        """Per-tier (item_buttons, items) for this seed's gem count, adding the
+        matching item / mission-hint slots to removed_shop_slots.  Full size
+        from SHOP_FULL_SCALE_GEMS gems up; fewer gems scale item buttons, items
+        and mission hints down.  Small seeds have no Shop E, so they're padded
+        with item buttons until A-D holds exactly one button per gem.
+        Option-only: no RNG draws."""
+        s = self.shop_scale
+        hints_on = bool(self.options.hints_in_shop.value)
+        tiers = [t for t, *_ in Locations.SHOP_TIER_CONFIGS]
+        item_btns: dict[str, int] = {}
+        items: dict[str, int] = {}
+        max_btns: dict[str, int] = {}
+        for tier, _display, item_obs, hint_obs in Locations.SHOP_TIER_CONFIGS:
+            item_btns[tier] = max(1, _round_half_up(item_obs * s))
+            items[tier] = _round_half_up(Locations.ITEMS_PER_SHOP * s)
+            max_btns[tier] = item_obs + Locations.SHOP_EXTRA_ITEM_SLOTS[tier]
+            keep_hints = _round_half_up((hint_obs - 1) * s) if hints_on else 0
+            self.removed_shop_slots.update(
+                f"{tier}_HINT_{h}" for h in range(2 + keep_hints, hint_obs + 1)
+            )
+        if self.shop_small_seed:
+            hint_btns = sum(1 for sl in Locations.SHOP_SLOT_ORDER
+                            if "_HINT_" in sl and sl not in self.removed_shop_slots)
+            short = self.shop_gem_count - hint_btns - sum(item_btns.values())
+            while short > 0:
+                room = [t for t in tiers if item_btns[t] < max_btns[t]]
+                if not room:
+                    break
+                for t in room[:short]:
+                    item_btns[t] += 1
+                short -= len(room[:short])
+        for t in tiers:
+            items[t] = max(items[t], item_btns[t])
+        self.removed_shop_slots.update(
+            f"{t}_ITEM_{i}" for t in tiers for i in range(item_btns[t] + 1, max_btns[t] + 1)
+        )
+        return {t: (item_btns[t], items[t]) for t in tiers}
+
     def _generate_shop_assignments(self) -> tuple:
         """
-        Randomly distributes 60 shop items across 14 obelisks (15 per shop).
-        Exactly 1 progression slot per shop. ~half of remaining slots are filler-only.
+        Randomly distributes each tier's items (per shop_layout) across its
+        item buttons, min 1 each.  At most max_progression_items_in_each_shop
+        progression slots per non-A shop; ~half of remaining slots are
+        filler-only.  Fills shop_active_item_ids.
         Returns (obelisk_assignments, progression_slots, filler_only_locations).
         """
         from .locations.Locations import SHOP_TIER_CONFIGS, TIER_ITEM_IDS, ITEMS_PER_SHOP
@@ -1152,13 +1279,13 @@ class aomWorld(World):
         #     that specific softlock vector.
         #   * Advisory warning — emit on a looser set of risky combos so
         #     players get a heads-up without forcing a behaviour change.
-        wins_to_open = int(self.options.wins_to_open_shop.value)
+        wins_to_open = self.wins_to_open_shop_eff
         ring_cap     = int(self.options.max_keys_on_keyrings.value)
         if max_prog > 0:
             if wins_to_open <= 1 and 0 < ring_cap <= 2:
                 logger.warning(
                     "AoMR: gem-shop softlock risk detected "
-                    f"(wins_to_open_shop={wins_to_open}, "
+                    f"(wins between shops={wins_to_open}, "
                     f"max_keys_on_keyrings={ring_cap}, "
                     f"max_progression_items_in_each_shop={max_prog}). "
                     "With shops opening immediately and very small key "
@@ -1170,7 +1297,7 @@ class aomWorld(World):
             elif wins_to_open <= 2 or 0 < ring_cap <= 3:
                 logger.warning(
                     "AoMR: gem-shop softlock risk "
-                    f"(wins_to_open_shop={wins_to_open}, "
+                    f"(wins between shops={wins_to_open}, "
                     f"max_keys_on_keyrings={ring_cap}, "
                     f"max_progression_items_in_each_shop={max_prog}). "
                     "Shops open quickly and/or key rings carry few keys. "
@@ -1178,12 +1305,14 @@ class aomWorld(World):
                     "may soft-lock progress. Generation continues."
                 )
 
-        for tier_name, _display, item_obs, _hint_obs in SHOP_TIER_CONFIGS:
-            locs = list(TIER_ITEM_IDS[tier_name])  # 15 location IDs for this tier
+        for tier_name, _display, _item_obs, _hint_obs in SHOP_TIER_CONFIGS:
+            n_btns, n_items = self.shop_layout[tier_name]
+            locs = list(TIER_ITEM_IDS[tier_name])[:n_items]
+            self.shop_active_item_ids.extend(locs)
             self.random.shuffle(locs)
 
             # Marsh (tier A) never allows progression regardless of the option.
-            n_prog = 0 if tier_name == "A" else max_prog
+            n_prog = 0 if tier_name == "A" else min(max_prog, n_items)
             progression_slots[tier_name] = set(locs[:n_prog])
 
             # Of the remaining slots, randomly pick ~50% to be filler-only
@@ -1195,8 +1324,7 @@ class aomWorld(World):
             if n_filler_only > 0:
                 filler_only_locs.update(self.random.sample(non_prog, n_filler_only))
 
-            # Distribute 15 items across item_obs obelisks, min 1 each
-            counts = self._random_distribute(ITEMS_PER_SHOP, item_obs)
+            counts = self._random_distribute(n_items, n_btns)
             self.random.shuffle(counts)
 
             ptr = 0
@@ -2156,8 +2284,8 @@ class aomWorld(World):
             _n_starting_gems = int(getattr(self, "starting_gems_from_pool", 0))
             locked_gem_count = max(0, locked_gem_count - _n_starting_gems)
             visible_location_count -= locked_gem_count
-            # 60 shop item slots are free fill targets.
-            visible_location_count += len(Locations.ALL_SHOP_ITEM_IDS)
+            # Active shop item slots (60 at full size) are free fill targets.
+            visible_location_count += len(self.shop_active_item_ids)
             # Progressive Shop Info hint slots are locked by
             # Rules.place_progressive_shop_info — do NOT add them.
             # Shop E card locations are fully force-placed by
@@ -2576,6 +2704,10 @@ class aomWorld(World):
                 self.multiworld.push_precollected(
                     self.create_item(Items.aomItemData.GEM.item_name)
                 )
+        for _ in range(self.starting_psi_to_precollect):
+            self.multiworld.push_precollected(
+                self.create_item(Items.aomItemData.PROGRESSIVE_SHOP_INFO.item_name)
+            )
 
         # Split itempool: route a percentage of filler items into
         # self.local_filler_items so pre_fill can place them locally.
@@ -2676,7 +2808,7 @@ class aomWorld(World):
         data: dict = {
             "version_public": 0,
             "version_major":  2,
-            "version_minor":  3,
+            "version_minor":  4,
             "disabled_campaigns": [c.id for c in self.disabled_campaigns],
             "excluded_scenarios": sorted(getattr(self, "excluded_scenarios", set())),
             "points_scale":   float(getattr(self, "points_scale", 1.0)),
@@ -2689,6 +2821,13 @@ class aomWorld(World):
             "optional_objectives": self.optional_objectives_enabled,
             "excluded_civs":  sorted(self.excluded_civs),
         }
+        # Victory gems the player can deduce from YAML settings alone.  Starting
+        # gems free up random victories, so then none is knowable.
+        gem_name = Items.aomItemData.GEM.item_name
+        data["known_gem_victories"] = [
+            loc.address for loc in self.multiworld.get_locations(self.player)
+            if loc.locked and loc.item is not None and loc.item.name == gem_name
+        ] if self.gem_shop_enabled and not int(getattr(self, "starting_gems_from_pool", 0)) else []
         if self.options.random_major_gods:
             data["god_assignments"] = self.god_assignments
         data["minor_god_assignments"] = self.minor_god_assignments
@@ -2696,6 +2835,7 @@ class aomWorld(World):
         data["archaic_forbids"]       = self.archaic_forbids
         data["god_power_assignments"] = self.god_power_assignments
         data["trap_percentage"]       = int(self.options.trap_percentage.value)
+        data["individual_location_logic"] = bool(self.options.individual_location_logic.value)
 
         # Scenario unlock items: per-scenario keys (max==1) or Key Rings (max>=2).
         data["max_keys_on_keyrings"]      = int(self.max_keys_on_keyrings)
@@ -2726,7 +2866,7 @@ class aomWorld(World):
         }
 
         if self.gem_shop_enabled:
-            data["wins_to_open_shop"]   = int(self.options.wins_to_open_shop.value)
+            data["wins_to_open_shop"]   = self.wins_to_open_shop_eff
 
             # Obelisk → location_id list (determined at generation)
             data["shop_obelisk_assignments"] = {
@@ -2735,7 +2875,7 @@ class aomWorld(World):
 
             # Per-location item details (populated after fill)
             shop_item_details: dict[int, dict] = {}
-            for loc_id in Locations.ALL_SHOP_ITEM_IDS:
+            for loc_id in self.shop_active_item_ids:
                 name = Locations.location_id_to_name.get(loc_id)
                 if name:
                     location = self.multiworld.get_location(name, self.player)
@@ -2755,13 +2895,19 @@ class aomWorld(World):
             #   C — HINT_1 is PSI; remaining hints                  random(1..2)
             #   D — HINT_1 is PSI; no other hints
             # Mission count is rolled once at gen time so it appears as a
-            # static value on the button.
-            _MISSION_RANGES = {"A": (1, 4), "B": (1, 3), "C": (1, 2)}
+            # static value on the button.  Smaller seeds scale the upper bound.
+            _MISSION_RANGES = {
+                t: (1, max(1, _round_half_up(hi * self.shop_scale)))
+                for t, hi in (("A", 4), ("B", 3), ("C", 2))
+            }
             shop_hint_config: dict[str, dict] = {}
             for tier, _display, _item_obs, hint_obs in Locations.SHOP_TIER_CONFIGS:
                 psi_used = False
                 for h in range(1, hint_obs + 1):
                     slot_id = f"{tier}_HINT_{h}"
+                    if slot_id in self.removed_shop_slots:
+                        psi_used = True
+                        continue
                     if tier in Locations.PROGRESSIVE_INFO_TIERS and not psi_used:
                         # PSI always at HINT_1 for tiers that have one.
                         shop_hint_config[slot_id] = {
@@ -2783,6 +2929,9 @@ class aomWorld(World):
                         "missions_range": (count, count),
                     }
             data["shop_hint_config"] = shop_hint_config
+            data["removed_shop_slots"] = sorted(self.removed_shop_slots)
+            data["shop_slot_order"] = [s for s in Locations.SHOP_SLOT_ORDER
+                                       if s not in self.removed_shop_slots]
 
             # Shop E (gem sink) — 4 decks of 12 cards, ordered.  Only present
             # when the budget gate passed in generate_early.  Client uses the

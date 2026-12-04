@@ -234,17 +234,16 @@ def create_regions(multiworld: MultiWorld, player: int) -> None:
         connect_regions(campaign_regions[scenario.campaign], scenario_region)
     # Shop region — only create it when the Gem Shop option is enabled.
     if bool(multiworld.worlds[player].options.gem_shop.value):
-        from ..locations.Locations import (ALL_SHOP_ITEM_IDS as _SHOP_IDS,
-            ALL_PROGRESSIVE_INFO_IDS as _INFO_IDS,
+        from ..locations.Locations import (PROGRESSIVE_INFO_IDS as _INFO_IDS,
             SHOP_E_LOCATION_IDS as _SHOP_E_IDS,
             location_id_to_name as _lid2name)
         from BaseClasses import Location as _ShopLoc
+        _world = multiworld.worlds[player]
         shop_region = create_region(multiworld, player, "Shop")
-        _shop_locs = list(_SHOP_IDS) + list(_INFO_IDS)
+        _shop_locs = list(_world.shop_active_item_ids) + [_INFO_IDS[t] for t in _world.active_psi_tiers]
         # Shop E locations only registered when the budget gate passed in
         # generate_early.  Only the active subset (per_deck_depth × 4) is
         # added — the rest of the reserved Shop E id block stays unused.
-        _world = multiworld.worlds[player]
         if getattr(_world, "shop_e_enabled", False):
             _active_e = getattr(_world, "shop_e_active_ids", set()) or set(_SHOP_E_IDS)
             _shop_locs += [lid for lid in _SHOP_E_IDS if lid in _active_e]

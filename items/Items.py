@@ -1170,9 +1170,9 @@ class aomItemData(enum.IntEnum):
     # Stunning Blow: Ajax's Gore (shield bash) stuns the target for 10 seconds.
     AJAX_STUNNING_BLOW        = 2700, "Ajax Stunning Blow",           HeroSpecialEffect("Ajax", "Gore Stun All 10 10")
 
-    # Smiting Strikes: Ajax's HandAttack temporarily reduces the target's
+    # Shrink Strike: Ajax's HandAttack temporarily reduces the target's
     # MaxHP and visually shrinks them on hit.
-    AJAX_SMITING_STRIKES      = 2701, "Ajax Smiting Strikes",         HeroSpecialEffect("Ajax", "HandAttack StatModify+VisualScale Unit 0.5 MaxHP")
+    AJAX_SMITING_STRIKES      = 2701, "Ajax Shrink Strike",           HeroSpecialEffect("Ajax", "HandAttack StatModify+VisualScale Unit 0.5 MaxHP")
 
     # Shield Bash AOE: Increases the area of effect of Ajax's Gore (shield bash)
     # by 10, hitting multiple nearby enemies simultaneously.
@@ -1181,11 +1181,11 @@ class aomItemData(enum.IntEnum):
     # --- Chiron — 2800-2899 ---
 
     # Poison Arrow: Chiron's RangedAttack applies a damage-over-time poison
-    # effect to targets, dealing additional damage over 5 seconds.
+    # effect to targets, dealing additional damage over 20 seconds.
     CHIRON_POISON_ARROW       = 2800, "Chiron Poison Arrow",          HeroSpecialEffect("Chiron", "RangedAttack DamageOverTime All 5 10")
 
     # Crippling Fire: Chiron's RangedAttack slows the target's attack rate
-    # for 3 seconds, reducing their offensive output.
+    # by a 3x ROF modifier, reducing their offensive output.
     CHIRON_CRIPPLING_FIRE     = 2801, "Chiron Crippling Fire",        HeroSpecialEffect("Chiron", "RangedAttack StatModify Unit 3 ROF")
 
     # Shotgun Special: Chiron's ChargedRangedAttack (special shot) fires
@@ -1194,7 +1194,7 @@ class aomItemData(enum.IntEnum):
 
     # --- Amanra — 2900-2999 ---
 
-    # Whirlwind Throw: Amanra's JumpAttack (leap strike) throws the target
+    # Shockwave Jump: Amanra's JumpAttack (leap strike) throws the target
     # unit through the air on hit.
     AMANRA_SHOCKWAVE_JUMP     = 2900, "Amanra Shockwave Jump",        HeroSpecialEffect("Amanra", "JumpAttack Throw All 10 10")
 
@@ -1208,12 +1208,12 @@ class aomItemData(enum.IntEnum):
 
     # --- Odysseus — 3000-3099 ---
 
-    # Entangling Shot: Odysseus's ChargedRangedAttack snares the target,
-    # reducing their movement speed for 10 seconds.
-    ODYSSEUS_ENTANGLING_SHOT  = 3000, "Odysseus Entangling Shot",     HeroSpecialEffect("Odysseus", "ChargedRangedAttack Snare All 10 10")
+    # Entangling Shot: Odysseus's ChargedRangedAttack stuns the target
+    # for 5 seconds.
+    ODYSSEUS_ENTANGLING_SHOT  = 3000, "Odysseus Entangling Shot",     HeroSpecialEffect("Odysseus", "ChargedRangedAttack Stun All 5 5")
 
-    # Swift Escape: Odysseus's RangedAttack temporarily boosts his own
-    # movement speed after firing, helping him reposition.
+    # Swift Escape: Odysseus's RangedAttack applies a 0.5x Speed modifier
+    # to the target, slowing pursuers so he can reposition.
     ODYSSEUS_SWIFT_ESCAPE     = 3001, "Odysseus Swift Escape",        HeroSpecialEffect("Odysseus", "RangedAttack StatModify Unit 0.5 Speed")
 
     # Perfect Accuracy: Odysseus's RangedAttack gains +5 perfect accuracy,

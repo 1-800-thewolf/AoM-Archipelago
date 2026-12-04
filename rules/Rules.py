@@ -55,6 +55,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from BaseClasses import CollectionState, Item, ItemClassification, LocationProgressType
 from worlds.generic.Rules import add_rule, forbid_item, set_rule
 
@@ -101,7 +103,6 @@ from ..locations.Locations import (
     aomLocationData,
     aomLocationType,
     VICTORY_LOCATIONS,
-    ALL_SHOP_ITEM_IDS,
     ALL_PROGRESSIVE_INFO_IDS,
     SHOP_TIER_CONFIGS,
     TIER_ITEM_IDS,
@@ -313,8 +314,9 @@ _SCENARIO_DATA: dict[int, tuple[int, int, float, bool, bool]] = {
     32: (3, 3, 16.0,  False, False),  # reach Mythic (1 advancement); custom points
     # ---------------------------------------------------------------------------
     # New Atlantis (APScenarioIDs 501-512)
-    # Age-capped (501,503,504,505,511,512) and exempt (506,507) scenarios ignore
-    # min_required_unlocks; only points_needed gates them.
+    # Age-capped (501,503,504,505,511,512) and exempt (506) scenarios ignore
+    # min_required_unlocks; only points_needed gates them.  507 is gated only
+    # on the played civ's Heroic Myth Units item (Rocs are needed to win).
     # ---------------------------------------------------------------------------
     501: (3, 0,  4.0, False, False),  # age-capped @Heroic; custom points
     502: (1, 1,  2.0, False, False),  # reach Classical (1 advancement)
@@ -322,12 +324,12 @@ _SCENARIO_DATA: dict[int, tuple[int, int, float, bool, bool]] = {
     504: (3, 0, 19.0, False, False),  # age-capped @Heroic; custom points
     505: (3, 0, 8.0, False, False),  # age-capped @Heroic
     506: (4, 0,  0.0, True,  False),  # Mythic start, NO TC — always accessible
-    507: (3, 0,  0.0, True,  False),  # always accessible — sphere 1
+    507: (3, 0,  0.0, False, False),  # needs <civ> Heroic Myth Units only
     508: (3, 0, 8.0, False, False),  # custom: no age floor
     509: (3, 0,  1.0, False, False),  # custom: no age floor + points
     510: (3, 3, 11.0, False, False),  # reach Mythic (1 advancement)
     511: (4, 0, 13.0, False, False),  # age-capped @Mythic; custom points
-    512: (4, 0,  4.0, False, False),  # age-capped @Mythic; custom points
+    512: (4, 0,  4.0, False, False),  # age-capped @Mythic, NO TC; custom points
     # ---------------------------------------------------------------------------
     # The Golden Gift (APScenarioIDs 601-604)
     # 601,602 age-capped @Heroic; 603 heroic-floor (Mythic via 3 unlocks);
@@ -409,15 +411,12 @@ _HUMAN_UNITS: dict[str, dict[int, list[str]]] = {
         2: ["Can train Hypaspist", "Can train Peltast", "Can train Prodromos"],
     },
     "Egyptian": {
-        1: ["Can train Spearman", "Can train Axeman",
-            "Can train Slinger", "Can train Chariot Archer"],
-        2: ["Can train Camel Rider", "Can train War Elephant"],
+        1: ["Can train Spearman", "Can train Axeman", "Can train Slinger"],
+        2: ["Can train Chariot Archer", "Can train Camel Rider", "Can train War Elephant"],
     },
     "Norse": {
         0: ["Can train Berserk"],   # archaic, item needed, no unlock required
-        # Hirdman intentionally omitted — its unlock item is classified Useful,
-        # not Progression, so it must not gate scenario access here.
-        1: ["Can train Throwing Axeman", "Can train Raiding Cavalry"],
+        1: ["Can train Throwing Axeman", "Can train Raiding Cavalry", "Can train Hirdman"],
         2: ["Can train Jarl", "Can train Huskarl"],
     },
     "Atlantean": {
@@ -506,10 +505,16 @@ _TITAN_ITEM_BY_CIV: dict[str, str] = {
 # unit or toward the points gate here.  (Exempt / scenario-7 no-TC scenarios
 # don't run the unit machinery anyway; they're listed for documentation and
 # defence-in-depth.)
-_SCENARIO_NO_TC: frozenset = frozenset({1, 7, 25, 503, 506})
+_SCENARIO_NO_TC: frozenset = frozenset({1, 7, 10, 11, 25, 29, 503, 506, 512})
 
 # Point value of a buildable Titan toward the per-scenario points threshold.
 _TITAN_POINTS: float = 10.0
+
+# A Titan stands in for the required military unit only in scenarios starting
+# Heroic or later (start_age_num 3+).  From an Archaic/Classical start, aging
+# all the way to Titan with no army is too much to expect; the Titan's points
+# still count there.
+_TITAN_UNIT_MIN_START_AGE: int = 3
 
 
 def _titan_buildable(
@@ -581,7 +586,8 @@ def _excluded_myth_items(floor_minor_god_techs) -> frozenset:
 #     "Joins the Campaign" items + Chiron-didn't-die + Ajax/Amanra Dreams).
 #   * Relic-effect items — 0.2 per relic present in the scenario (0 if none).
 #   * Progressive Wonder — 3 pts once the player can build wonders anywhere/any
-#     age (>= tier 5); otherwise 0.
+#     age (>= tier 5); otherwise 0.  Scenario 32 adds +2 at 2 copies, +1 at 5,
+#     +3 at 6 (_FOTT32_WONDER_TIER_PTS).
 #   * Titans — handled in the rule factories via `_titan_buildable` (+10), which
 #     already gates on civ + Mythic reachability + town centre.
 
@@ -589,6 +595,7 @@ _WONDER_ITEM_NAME    = aomItemData.PROGRESSIVE_WONDER.item_name
 _DREAMS_ITEM_NAME    = aomItemData.AJAX_AMANRA_DREAMS.item_name
 _CHIRON_DIDNT_DIE_NAME = aomItemData.CHIRON_DIDNT_DIE.item_name
 _WONDER_ANYWHERE_ANYAGE_TIER = 5   # ProgressiveWonder copies for anywhere + any age
+_FOTT32_WONDER_TIER_PTS = ((2, 2.0), (5, 1.0), (6, 3.0))   # (copies held, pts) — scenario 32 only
 
 # Starting-army myth-unit protos by age (proto names as used in a StartingArmy
 # item's unit_name).  A myth starting army is worth 2 * age_tier
@@ -885,6 +892,14 @@ def count_points(state: CollectionState, player: int, ctx: "_ScoreCtx") -> float
     if ctx.n == 32 and state.has(_DREAMS_ITEM_NAME, player):
         total += 2.0
 
+    # Scenario 32 Wonder route — extra points per Progressive Wonder threshold,
+    # on top of the generic +3 above.
+    if ctx.n == 32:
+        n_wonder = state.count(_WONDER_ITEM_NAME, player)
+        for need, pts in _FOTT32_WONDER_TIER_PTS:
+            if n_wonder >= need:
+                total += pts
+
     return total
 
 
@@ -921,22 +936,21 @@ def _trap_scaled_points(points_needed: float, trap_percentage: int,
 
 
 # --------------------------------------------------
-# Age-capped scenarios: the player starts at a given age and cannot advance
-# beyond it (no TC, no Mythic temple, or scenario design cap).
-# Key = scenario global_number, value = max accessible age tier (0-3).
+# Age-capped scenarios: the vanilla scenario stops the player at a given age.
+# Key = scenario global_number, value = vanilla max age tier (0-3).
 # All units at tiers 0..max_tier are freely accessible with only the
 # corresponding 'Can train X' item — no age unlock items are required.
+# In game the age unlocks carry the player past this cap wherever there is a
+# town centre; logic counts that only for the Titan.
 # --------------------------------------------------
 
-# Scenarios where the starting age grants free access to all tiers up to the cap.
-# No age unlock items are needed; the player simply cannot advance beyond max_tier.
 _SCENARIO_AGE_CAP: dict[int, int] = {
     501: 2,  # NA 1:  starts Heroic, max Heroic → capped at tier 2
     503: 2,  # NA 3:  starts Heroic, no TC     → capped at tier 2
     504: 2,  # NA 4:  starts Heroic, max Heroic → capped at tier 2
     505: 2,  # NA 5:  starts Heroic, max Heroic → capped at tier 2
     511: 3,  # NA 11: starts Mythic, max Mythic → capped at tier 3
-    512: 3,  # NA 12: starts Mythic, max Mythic → capped at tier 3
+    512: 3,  # NA 12: starts Mythic, no TC     → capped at tier 3
     601: 2,  # GG 1:  starts Heroic, max Heroic → capped at tier 2
     602: 2,  # GG 2:  starts Heroic, max Heroic → capped at tier 2
 }
@@ -964,15 +978,18 @@ def _make_age_capped_scenario_rule(
     Any human or myth unit at tier <= max_tier puts the scenario in logic.
     Tiers above max_tier (e.g. Mythic on a Heroic-capped scenario) never count.
 
-    A Titan also counts as a trainable unit when the cap reaches Mythic
-    (max_tier >= 3), the scenario has a town centre, and the civ's Titan Age
-    item is held.
+    A Titan also counts as a trainable unit when the scenario has a town
+    centre, Mythic is reachable, and the civ's Titan Age is held.  The cap is
+    the vanilla limit only: in game the age unlocks carry the player past it,
+    so 3 unlocks reach Mythic here too.
     """
-    god_civ = _GOD_TO_CIV.get(god_id, "Greek")
-    has_tc  = scenario_n not in _SCENARIO_NO_TC
+    god_civ      = _GOD_TO_CIV.get(god_id, "Greek")
+    unlock_names = _CIV_UNLOCK_NAMES[god_civ]
+    has_tc       = scenario_n not in _SCENARIO_NO_TC
 
     def rule(state: CollectionState) -> bool:
-        can_titan = _titan_buildable(state, player, god_civ, max_tier >= 3, has_tc)
+        can_reach_mythic = max_tier >= 3 or count_civ_unlocks(state, player, unlock_names) >= 3
+        can_titan = _titan_buildable(state, player, god_civ, can_reach_mythic, has_tc)
         points = count_points(state, player, score_ctx)
         if can_titan:
             points += _TITAN_POINTS
@@ -1134,7 +1151,7 @@ def _make_scenario_rule(
 
         # A Titan satisfies the military-unit requirement (myth-only too — it
         # requires Mythic, the strictest tier).
-        if can_titan:
+        if can_titan and start_age_num >= _TITAN_UNIT_MIN_START_AGE:
             return True
 
         # ── Requirement 2: military unit ──────────────────────────────────
@@ -1168,6 +1185,313 @@ def _make_scenario_rule(
                 return True
 
         return False
+
+    return rule
+
+
+# --------------------------------------------------
+# Per-location requirements
+# --------------------------------------------------
+# A scenario with any entry in _LOCATION_REQS stops gating its entrance on the
+# age/military/points rule.  Tagged locations get their own _LocReq rule; every
+# other location in the scenario (Victory, Completion, untagged objectives,
+# relics) gets the full scenario rule instead.  Section and key gates stay on
+# the entrance.  An objective revealed only after another one must carry that
+# predecessor's requirements too.
+
+class _LocReq(NamedTuple):
+    age: int = 0            # age tier to reach: 1=Classical, 2=Heroic, 3=Mythic (start age counts)
+    military: bool = False  # a trainable military unit; implies at least Classical
+    points: float = 0.0     # count_points threshold, trap/multiworld-scaled like scenario points
+    either: bool = False    # military OR points, instead of both
+
+
+_FREE = _LocReq()
+_MIL  = _LocReq(age=1, military=True)
+
+
+def _mil_or_pts(points: float) -> _LocReq:
+    return _LocReq(military=True, points=points, either=True)
+
+# Set from the AoM Location Logic page export, 2026-11-30.
+_LOCATION_REQS: dict[aomLocationData, _LocReq] = {
+    # FotT 2 Consequences
+    aomLocationData.FOTT_2_OBJ_1:   _LocReq(age=1),  # Advance to the Classical Age.
+    aomLocationData.FOTT_2_OBJ_2:   _FREE,           # Gather 400 Food
+    aomLocationData.FOTT_2_OBJ_3:   _FREE,           # Build a House
+    aomLocationData.FOTT_2_OBJ_4:   _FREE,           # Build a Temple
+    # FotT 3 Scratching the Surface
+    aomLocationData.FOTT_3_OBJ_1:   _FREE,           # Reach the unclaimed Settlement.
+    aomLocationData.FOTT_3_OBJ_2:   _FREE,           # Build a Town Center.
+    aomLocationData.FOTT_3_RELIC_1: _FREE,
+    aomLocationData.FOTT_3_RELIC_2: _FREE,
+    aomLocationData.FOTT_3_RELIC_3: _FREE,
+    # FotT 4 A Fine Plan
+    aomLocationData.FOTT_4_OBJ_1:   _FREE,           # Find and take a Gold Mine from the Trojans.
+    aomLocationData.FOTT_4_RELIC_1: _FREE,
+    aomLocationData.FOTT_4_RELIC_2: _MIL,
+    aomLocationData.FOTT_4_RELIC_3: _MIL,
+    # FotT 5 Just Enough Rope
+    aomLocationData.FOTT_5_OBJ_1:   _FREE,           # Defeat the cavalry attacking Ajax.
+    aomLocationData.FOTT_5_OBJ_2:   _FREE,           # Reach Ajax's Town Center.
+    aomLocationData.FOTT_5_RELIC_1: _FREE,
+    aomLocationData.FOTT_5_RELIC_2: _FREE,
+    # FotT 6 I Hope This Works
+    aomLocationData.FOTT_6_OBJ_1:   _FREE,           # Accumulate 1000 Wood.
+    aomLocationData.FOTT_6_RELIC_1: _FREE,
+    aomLocationData.FOTT_6_RELIC_2: _FREE,
+    aomLocationData.FOTT_6_RELIC_3: _FREE,
+    aomLocationData.FOTT_6_RELIC_4: _FREE,
+    aomLocationData.FOTT_6_RELIC_5: _FREE,
+    # FotT 7 More Bandits
+    aomLocationData.FOTT_7_OBJ_1:   _FREE,           # Reach the prison area.
+    aomLocationData.FOTT_7_OBJ_2:   _FREE,           # Defeat the bandits guarding the prison.
+    aomLocationData.FOTT_7_OBJ_3:   _FREE,           # Destroy the enemy Watch Tower and Barracks.
+    aomLocationData.FOTT_7_OBJ_4:   _LocReq(points=1),  # Destroy the enemy Watch Tower and Temple.
+    aomLocationData.FOTT_7_RELIC_1: _FREE,
+    aomLocationData.FOTT_7_RELIC_2: _FREE,
+    aomLocationData.FOTT_7_RELIC_3: _LocReq(points=1),
+    aomLocationData.FOTT_7_RELIC_4: _LocReq(points=1),
+    # FotT 8 Bad News
+    aomLocationData.FOTT_8_RELIC_1: _FREE,
+    # FotT 12 Light Sleeper
+    aomLocationData.FOTT_12_OBJ_1:   _FREE,          # Kill the guards watching the Laborers.
+    aomLocationData.FOTT_12_OBJ_2:   _FREE,          # Bring at least five Villagers safely to their Town Center.
+    aomLocationData.FOTT_12_RELIC_1: _FREE,
+    # FotT 13 Tug of War
+    aomLocationData.FOTT_13_RELIC_1: _FREE,
+    aomLocationData.FOTT_13_RELIC_2: _FREE,
+    aomLocationData.FOTT_13_RELIC_3: _FREE,
+    aomLocationData.FOTT_13_RELIC_4: _FREE,
+    aomLocationData.FOTT_13_RELIC_5: _FREE,
+    aomLocationData.FOTT_13_RELIC_6: _FREE,
+    aomLocationData.FOTT_13_RELIC_7: _FREE,
+    # FotT 14 Isis, Hear My Plea
+    aomLocationData.FOTT_14_RELIC_1: _FREE,
+    # FotT 15 Let's Go
+    aomLocationData.FOTT_15_OBJ_1:   _FREE,          # Survive until Setna's transports arrive from the southwest.
+    aomLocationData.FOTT_15_OBJ_2:   _FREE,          # Move your troops to the allied purple town.
+    aomLocationData.FOTT_15_RELIC_1: _MIL,
+    aomLocationData.FOTT_15_RELIC_2: _MIL,
+    aomLocationData.FOTT_15_RELIC_3: _MIL,
+    aomLocationData.FOTT_15_RELIC_4: _MIL,
+    aomLocationData.FOTT_15_RELIC_5: _MIL,
+    # FotT 17 The Jackal's Stronghold
+    aomLocationData.FOTT_17_OBJ_1:    _FREE,         # Bring Amanra to the village.
+    aomLocationData.FOTT_17_RELIC_1:  _FREE,
+    aomLocationData.FOTT_17_RELIC_2:  _FREE,
+    aomLocationData.FOTT_17_RELIC_3:  _FREE,
+    aomLocationData.FOTT_17_RELIC_4:  _FREE,
+    aomLocationData.FOTT_17_RELIC_5:  _FREE,
+    aomLocationData.FOTT_17_RELIC_6:  _FREE,
+    aomLocationData.FOTT_17_RELIC_7:  _FREE,
+    aomLocationData.FOTT_17_RELIC_8:  _FREE,
+    aomLocationData.FOTT_17_RELIC_9:  _FREE,
+    aomLocationData.FOTT_17_RELIC_10: _FREE,
+    # FotT 18 A Long Way From Home
+    aomLocationData.FOTT_18_RELIC_1: _FREE,
+    aomLocationData.FOTT_18_RELIC_2: _FREE,
+    aomLocationData.FOTT_18_RELIC_3: _FREE,
+    aomLocationData.FOTT_18_RELIC_4: _FREE,
+    aomLocationData.FOTT_18_RELIC_5: _MIL,
+    # FotT 19 Watch That First Step
+    aomLocationData.FOTT_19_OBJ_1:   _FREE,          # Destroy the forward base to capture the Black Sails.
+    aomLocationData.FOTT_19_OBJ_2:   _FREE,          # Claim a Settlement.
+    aomLocationData.FOTT_19_RELIC_1: _LocReq(age=1, military=True, points=6),
+    aomLocationData.FOTT_19_RELIC_2: _LocReq(age=1, military=True, points=6),
+    # FotT 20 Where They Belong
+    aomLocationData.FOTT_20_OBJ_1:   _LocReq(age=1, military=True, points=28),  # Survive until Arkantos arrives.
+    aomLocationData.FOTT_20_RELIC_1: _FREE,
+    aomLocationData.FOTT_20_RELIC_2: _FREE,
+    aomLocationData.FOTT_20_RELIC_3: _MIL,
+    aomLocationData.FOTT_20_RELIC_4: _LocReq(age=1, military=True, points=28),
+    aomLocationData.FOTT_20_RELIC_5: _LocReq(age=1, military=True, points=28),
+    # FotT 21 Old Friends
+    aomLocationData.FOTT_21_OBJ_1:     _FREE,                           # Save the pigs from being slaughtered.
+    aomLocationData.FOTT_21_OBJ_2:     _FREE,                           # Bring the Boars and Pigs past the gates to the Temple of Zeus.
+    aomLocationData.FOTT_21_RELIC_1:   _FREE,
+    aomLocationData.FOTT_21_RELIC_2:   _LocReq(points=4),
+    aomLocationData.FOTT_21_RELIC_3:   _LocReq(points=4),
+    aomLocationData.FOTT_21_RELIC_4:   _FREE,
+    aomLocationData.FOTT_21_RELIC_5:   _FREE,
+    aomLocationData.FOTT_21_RELIC_6:   _FREE,
+    # FotT 22 North
+    aomLocationData.FOTT_22_OBJ_1:     _FREE,                           # Claim a Settlement.
+    aomLocationData.FOTT_22_RELIC_1:   _FREE,
+    aomLocationData.FOTT_22_RELIC_2:   _FREE,
+    aomLocationData.FOTT_22_RELIC_3:   _FREE,
+    aomLocationData.FOTT_22_RELIC_4:   _FREE,
+    # FotT 23 The Dwarven Forge
+    aomLocationData.FOTT_23_OBJ_1:     _FREE,                           # Build a Town Center.
+    aomLocationData.FOTT_23_OBJ_2:     _LocReq(points=16),              # Eliminate the Giants and Trolls near the Dwarven Forge.
+    aomLocationData.FOTT_23_RELIC_1:   _FREE,
+    aomLocationData.FOTT_23_RELIC_2:   _FREE,
+    aomLocationData.FOTT_23_RELIC_3:   _FREE,
+    # FotT 24 Not From Around Here
+    aomLocationData.FOTT_24_OBJ_3:     _LocReq(age=2),                  # Advance to the Heroic Age.
+    # FotT 26 Union
+    aomLocationData.FOTT_26_OBJ_1:     _FREE,                           # Follow the trail to the first Norse clan.
+    aomLocationData.FOTT_26_OBJ_2:     _FREE,                           # Defeat the Trolls in the mines to the west.
+    aomLocationData.FOTT_26_OBJ_3:     _FREE,                           # Exit the mines and find two more Norse clans.
+    aomLocationData.FOTT_26_OBJ_4:     _FREE,                           # Build five towers near the flagged sites around Lothbrok's village.
+    # FotT 27 The Well of Urd
+    aomLocationData.FOTT_27_RELIC_1:   _LocReq(points=10),
+    aomLocationData.FOTT_27_RELIC_2:   _LocReq(points=10),
+    aomLocationData.FOTT_27_RELIC_3:   _FREE,
+    # FotT 28 Beneath the Surface
+    aomLocationData.FOTT_28_RELIC_1:   _FREE,
+    aomLocationData.FOTT_28_RELIC_2:   _FREE,
+    aomLocationData.FOTT_28_RELIC_3:   _FREE,
+    aomLocationData.FOTT_28_RELIC_4:   _FREE,
+    aomLocationData.FOTT_28_RELIC_5:   _FREE,
+    # FotT 30 All Is Not Lost
+    aomLocationData.FOTT_30_OBJ_1:     _FREE,                           # Build a Town Center in the abandoned mining town.
+    aomLocationData.FOTT_30_OBJ_2:     _FREE,                           # Build up your defenses before Gargarensis attacks.
+    aomLocationData.FOTT_30_RELIC_1:   _FREE,
+    aomLocationData.FOTT_30_RELIC_2:   _FREE,
+    aomLocationData.FOTT_30_RELIC_3:   _LocReq(points=27),
+    aomLocationData.FOTT_30_RELIC_4:   _FREE,
+    aomLocationData.FOTT_30_RELIC_5:   _LocReq(points=27),
+    # FotT 31 Welcome Back
+    aomLocationData.FOTT_31_OBJ_1:     _FREE,                           # Claim a Settlement on Atlantis.
+    aomLocationData.FOTT_31_RELIC_1:   _FREE,
+    # FotT 32 A Place in My Dreams
+    aomLocationData.FOTT_32_RELIC_1:   _FREE,
+    aomLocationData.FOTT_32_RELIC_2:   _LocReq(points=16),
+    aomLocationData.FOTT_32_RELIC_3:   _LocReq(age=1, military=True, points=16),
+    # NA 1 A Lost People
+    aomLocationData.NA_1_OBJ_1:        _MIL,                            # Build an army of at least ten soldiers
+    # NA 2 Atlantis Reborn
+    aomLocationData.NA_2_OBJ_1:        _FREE,                           # Repair the Temples to Kronos and Oranos
+    aomLocationData.NA_2_OBJ_2:        _LocReq(age=1),                  # Advance to the Classical Age
+    aomLocationData.NA_2_RELIC_1:      _FREE,
+    aomLocationData.NA_2_RELIC_2:      _FREE,
+    aomLocationData.NA_2_RELIC_3:      _LocReq(points=2),
+    aomLocationData.NA_2_RELIC_4:      _MIL,
+    aomLocationData.NA_2_RELIC_5:      _MIL,
+    aomLocationData.NA_2_RELIC_6:      _MIL,
+    aomLocationData.NA_2_RELIC_7:      _MIL,
+    aomLocationData.NA_2_RELIC_8:      _LocReq(points=2),
+    aomLocationData.NA_2_RELIC_9:      _LocReq(points=2),
+    # NA 3 Greetings From Greece
+    aomLocationData.NA_3_RELIC_1:      _FREE,
+    aomLocationData.NA_3_RELIC_2:      _FREE,
+    aomLocationData.NA_3_RELIC_3:      _FREE,
+    aomLocationData.NA_3_RELIC_4:      _FREE,
+    # NA 4 Odin's Tower
+    aomLocationData.NA_4_RELIC_1:      _FREE,
+    aomLocationData.NA_4_RELIC_2:      _MIL,
+    aomLocationData.NA_4_RELIC_3:      _MIL,
+    # NA 5 The Ancient Relics
+    aomLocationData.NA_5_RELIC_1:      _MIL,
+    aomLocationData.NA_5_RELIC_2:      _FREE,
+    aomLocationData.NA_5_RELIC_4:      _LocReq(age=1, military=True, points=8),
+    # NA 7 Betrayal at Sikyos
+    aomLocationData.NA_7_RELIC_1:      _FREE,
+    aomLocationData.NA_7_RELIC_2:      _FREE,
+    # NA 8 Cerberus
+    aomLocationData.NA_8_RELIC_1:      _FREE,
+    aomLocationData.NA_8_RELIC_2:      _FREE,
+    aomLocationData.NA_8_RELIC_3:      _FREE,
+    aomLocationData.NA_8_RELIC_4:      _FREE,
+    aomLocationData.NA_8_RELIC_5:      _FREE,
+    aomLocationData.NA_8_RELIC_6:      _FREE,
+    aomLocationData.NA_8_RELIC_7:      _FREE,
+    # NA 9 Rampage
+    aomLocationData.NA_9_RELIC_1:      _FREE,
+    aomLocationData.NA_9_RELIC_2:      _FREE,
+    # NA 10 Making Amends
+    aomLocationData.NA_10_RELIC_1:     _FREE,
+    aomLocationData.NA_10_RELIC_2:     _FREE,
+    aomLocationData.NA_10_RELIC_3:     _FREE,
+    # NA 11 Atlantis Betrayed
+    aomLocationData.NA_11_OBJ_1:       _FREE,                           # Destroy the Automatons attacking the South Atlanteans
+    aomLocationData.NA_11_OBJ_2:       _LocReq(points=13),              # Destroy the Automatons attacking the West Atlanteans
+    aomLocationData.NA_11_OBJ_3:       _MIL,                            # Destroy the Automatons attacking the North Atlanteans
+    aomLocationData.NA_11_RELIC_1:     _FREE,
+    aomLocationData.NA_11_RELIC_2:     _LocReq(points=13),
+    aomLocationData.NA_11_RELIC_3:     _LocReq(points=13),
+    aomLocationData.NA_11_RELIC_4:     _LocReq(points=13),
+    aomLocationData.NA_11_RELIC_5:     _LocReq(points=13),
+    # NA 12 War of the Titans
+    aomLocationData.NA_12_OBJ_1:       _FREE,                           # Invoke Seed of Gaia on all four Pools
+    aomLocationData.NA_12_RELIC_1:     _FREE,
+    aomLocationData.NA_12_RELIC_2:     _FREE,
+    aomLocationData.NA_12_RELIC_3:     _FREE,
+    aomLocationData.NA_12_RELIC_4:     _FREE,
+    aomLocationData.NA_12_RELIC_5:     _FREE,
+    aomLocationData.NA_12_RELIC_6:     _FREE,
+    aomLocationData.NA_12_RELIC_7:     _FREE,
+    aomLocationData.NA_12_RELIC_8:     _FREE,
+    aomLocationData.NA_12_RELIC_9:     _FREE,
+    # GG 1 Brokk's Journey
+    aomLocationData.GG_1_OBJ_1:   _FREE,             # Bring Brokk and four Ox Carts to the tunnel entrance
+    # GG 3 Fight at the Forge
+    aomLocationData.GG_3_RELIC_6: _mil_or_pts(16),
+    # GG 4 Loki's Temples
+    aomLocationData.GG_4_OBJ_1:   _FREE,             # Destroy Loki's Temple near your Town Center
+    aomLocationData.GG_4_RELIC_1: _FREE,
+    aomLocationData.GG_4_RELIC_2: _mil_or_pts(1),
+    aomLocationData.GG_4_RELIC_3: _mil_or_pts(1),
+    aomLocationData.GG_4_RELIC_4: _FREE,
+    aomLocationData.GG_4_RELIC_5: _mil_or_pts(1),
+    aomLocationData.GG_4_RELIC_6: _mil_or_pts(1),
+}
+
+
+def _make_location_rule(
+    player: int,
+    scenario_n: int,
+    god_id: int,
+    req: _LocReq,
+    excluded_myth: frozenset = frozenset(),
+    trap_percentage: int = 0,
+    mw_factor: float = 1.0,
+):
+    """Rule for one `_LOCATION_REQS` location.  Never stricter than the
+    scenario rule: the reachable age counts the starting age, and any human,
+    myth or Titan unit the scenario rule accepts also counts as military."""
+    start_age_num, _, _, _, is_myth_only = _SCENARIO_DATA[scenario_n]
+    start_tier   = start_age_num - 1
+    max_tier     = _SCENARIO_AGE_CAP.get(scenario_n, 3)
+    god_civ      = _GOD_TO_CIV.get(god_id, "Greek")
+    unlock_names = _CIV_UNLOCK_NAMES[god_civ]
+    has_tc       = scenario_n not in _SCENARIO_NO_TC
+    ctx          = build_score_ctx(scenario_n, god_civ, start_age_num,
+                                   exclude_human=(scenario_n == 7))
+    points       = _trap_scaled_points(req.points, trap_percentage, mw_factor)
+    age          = max(req.age, 1) if req.military and not req.either else req.age
+    humans       = {} if is_myth_only else _HUMAN_UNITS.get(god_civ, {})
+    myths        = _MYTH_ITEMS_BY_UNLOCK.get(god_civ, {})
+
+    def has_military(state: CollectionState, reach: int, can_titan: bool) -> bool:
+        if reach < 1:
+            return False
+        if (can_titan and start_age_num >= _TITAN_UNIT_MIN_START_AGE) or (
+                god_id in _GREEK_FREE_MYTHIC_GODS and reach >= 3):
+            return True
+        for tier in range(0, reach + 1):
+            if any(state.has(u, player) for u in humans.get(tier, [])):
+                return True
+            myth = myths.get(tier)
+            if myth and myth not in excluded_myth and state.has(myth, player):
+                return True
+        return False
+
+    def rule(state: CollectionState) -> bool:
+        unlocks = min(count_civ_unlocks(state, player, unlock_names), 3)
+        reach = min(max_tier, max(start_tier, unlocks))
+        if reach < age:
+            return False
+        can_titan = (req.military or points > 0) and _titan_buildable(
+            state, player, god_civ, reach >= 3 or unlocks >= 3, has_tc)
+        points_ok = points <= 0 or (
+            count_points(state, player, ctx) + (_TITAN_POINTS if can_titan else 0) >= points)
+        if req.either:
+            return points_ok or has_military(state, reach, can_titan)
+        if not points_ok:
+            return False
+        return not req.military or has_military(state, reach, can_titan)
 
     return rule
 
@@ -1220,6 +1544,7 @@ def compute_scenarios_in_logic(
     trap_percentage: int = 0,
     excluded_scenario_numbers: set = frozenset(),
     multiworld_scale: float = 1.0,
+    entry_ok_out: dict = None,
 ) -> dict[int, bool]:
     """Replay gates 1-5 for every scenario without a multiworld and return
     `{global_number: in_logic}`.
@@ -1240,6 +1565,8 @@ def compute_scenarios_in_logic(
         held_gate_ids:           gate item ids the player holds.
         max_keys_on_keyrings:    option value (0 = key gate off).
         disabled_campaign_ids:   campaign.id ints to skip.
+        entry_ok_out:            when given, filled with {global_number: passed
+                                 gates 1-2} for `compute_locations_in_logic`.
     """
     state       = _DictState(received_counts)
     minor_god_assignments = minor_god_assignments or {}
@@ -1268,6 +1595,9 @@ def compute_scenarios_in_logic(
             if gid is not None and gid not in held_gate_ids:
                 result[n] = False
                 continue
+
+        if entry_ok_out is not None:
+            entry_ok_out[n] = True
 
         # Gates 3-5 — exempt scenarios skip the age/military/points machinery.
         if is_exempt:
@@ -1300,6 +1630,10 @@ def compute_scenarios_in_logic(
             result[n] = count_points(state, player, ctx) >= points_needed
             continue
 
+        if n == 507:
+            result[n] = state.has(_MYTH_ITEMS_BY_UNLOCK[god_civ][2], player)
+            continue
+
         if n == 7:
             ctx7 = build_score_ctx(n, god_civ, start_age_num, exclude_human=True)
             result[n] = count_points(state, player, ctx7) >= points_needed
@@ -1310,14 +1644,40 @@ def compute_scenarios_in_logic(
             start_age_num, min_required_unlocks, is_myth_only,
             ctx, points_needed,
             scenario_n=n, excluded_myth=excl,
+            wonder_anyage_alt=(n == 32),
         )
         ok = rule(state)
         if ok and n == 2:
             ok = count_civ_unlocks(state, player, unlock_names) >= 1
-        if ok and n == 32:
-            ok = count_civ_unlocks(state, player, unlock_names) >= 3
         result[n] = ok
 
+    return result
+
+
+def compute_locations_in_logic(
+    received_counts: dict[str, int],
+    god_assignments: dict[int, int],
+    entry_ok: dict[int, bool],
+    player: int = 1,
+    minor_god_assignments: dict = None,
+    trap_percentage: int = 0,
+    multiworld_scale: float = 1.0,
+) -> dict[int, bool]:
+    """`{location_id: in_logic}` for every `_LOCATION_REQS` location whose
+    scenario passed gates 1-2 (`entry_ok`, from `compute_scenarios_in_logic`'s
+    `entry_ok_out`).  Locations not returned follow their scenario's in-logic."""
+    state = _DictState(received_counts)
+    minor_god_assignments = minor_god_assignments or {}
+    result: dict[int, bool] = {}
+    for loc, req in _LOCATION_REQS.items():
+        n = loc.scenario.global_number
+        if n not in entry_ok:
+            continue
+        god_id = god_assignments.get(n) or _VANILLA_GODS[n]
+        excl   = _excluded_myth_items(minor_god_assignments.get(n, []))
+        rule   = _make_location_rule(player, n, god_id, req, excl,
+                                     trap_percentage, multiworld_scale)
+        result[loc.id] = rule(state)
     return result
 
 
@@ -1421,7 +1781,8 @@ def set_section_rules(world) -> None:
 
 def set_scenario_age_and_point_rules(world) -> None:
     """Apply per-scenario age/military/points access rules to every
-    section→scenario entrance.
+    section→scenario entrance — or, for scenarios with `_LOCATION_REQS`
+    entries, to the scenario's untagged locations instead.
 
     Three kinds of scenarios get different rule machinery:
       * `_SCENARIO_AGE_CAP[n]` — fixed-age scenarios; uses
@@ -1444,6 +1805,7 @@ def set_scenario_age_and_point_rules(world) -> None:
     disabled_campaigns = getattr(world, "disabled_campaigns", set())
     trap_pct = int(getattr(world.options, "trap_percentage").value)
     mw_scale = float(getattr(world, "points_scale", 1.0))
+    individual_logic = bool(world.options.individual_location_logic.value)
 
     section_names = {
         "Greek":       "Fall of the Trident: Greek",
@@ -1475,9 +1837,6 @@ def set_scenario_age_and_point_rules(world) -> None:
         start_age_num, min_required_unlocks, points_needed, is_exempt, is_myth_only = _SCENARIO_DATA[n]
         points_needed = _trap_scaled_points(points_needed, trap_pct, mw_scale)
 
-        if is_exempt:
-            continue
-
         god_id      = _get_scenario_god(world, n)
         vanilla_civ = _VANILLA_CIV[n]
         god_civ     = _GOD_TO_CIV.get(god_id, "Greek")
@@ -1485,15 +1844,40 @@ def set_scenario_age_and_point_rules(world) -> None:
         excl = _excluded_myth_items(
             getattr(world, "minor_god_assignments", {}).get(n, [])
         )
-        ctx = build_score_ctx(n, god_civ, start_age_num)
 
-        ent_name = entrance_name(section_for(n), scenario.region_name)
-        entrance = multiworld.get_entrance(ent_name, player)
+        # Per-location requirements: tagged locations get their own rule and the
+        # scenario rule moves off the entrance onto every untagged location.
+        loc_reqs = {loc.global_name(): req for loc, req in _LOCATION_REQS.items()
+                    if loc.scenario is scenario} if individual_logic else {}
+        if loc_reqs:
+            region = multiworld.get_region(scenario.region_name, player)
+            for loc in region.locations:
+                req = loc_reqs.get(loc.name)
+                if req is not None:
+                    add_rule(loc, _make_location_rule(
+                        player, n, god_id, req, excl, trap_pct, mw_scale,
+                    ))
+            full_gated = [loc for loc in region.locations if loc.name not in loc_reqs]
+
+            def gate(rule, locs=full_gated):
+                for loc in locs:
+                    add_rule(loc, rule)
+        else:
+            entrance = multiworld.get_entrance(
+                entrance_name(section_for(n), scenario.region_name), player)
+
+            def gate(rule, ent=entrance):
+                add_rule(ent, rule)
+
+        if is_exempt:
+            continue
+
+        ctx = build_score_ctx(n, god_civ, start_age_num)
 
         # Age-capped scenario: player cannot advance beyond the starting age.
         # All units up to the capped tier are freely accessible without unlock items.
         if n in _SCENARIO_AGE_CAP:
-            add_rule(entrance, _make_age_capped_scenario_rule(
+            gate(_make_age_capped_scenario_rule(
                 player, god_id, _SCENARIO_AGE_CAP[n], ctx, points_needed,
                 scenario_n=n, excluded_myth=excl,
             ))
@@ -1502,7 +1886,7 @@ def set_scenario_age_and_point_rules(world) -> None:
         # Heroic-floor scenario: tiers 0-2 are freely accessible (Heroic start),
         # but Mythic (tier 3) still requires 3 age unlock items.
         if n in _SCENARIO_HEROIC_FLOOR:
-            add_rule(entrance, _make_heroic_floor_scenario_rule(
+            gate(_make_heroic_floor_scenario_rule(
                 player, god_id, ctx, points_needed,
                 scenario_n=n, excluded_myth=excl,
             ))
@@ -1511,9 +1895,18 @@ def set_scenario_age_and_point_rules(world) -> None:
         # Scenario 604: points-only gate (no age/military requirement).
         # Formerly exempt (always accessible).
         if n == 604:
-            add_rule(entrance,
+            gate(
                 lambda state, c=ctx, p=points_needed:
                     count_points(state, player, c) >= p
+            )
+            continue
+
+        # Scenario 507 (NA 7): Rocs are required to win, and the client grants
+        # them only with the played civ's Heroic Myth Units item.
+        if n == 507:
+            gate(
+                lambda state, it=_MYTH_ITEMS_BY_UNLOCK[god_civ][2]:
+                    state.has(it, player)
             )
             continue
 
@@ -1521,7 +1914,7 @@ def set_scenario_age_and_point_rules(world) -> None:
         # no age or military unit unlock required — just points of non-unit items.
         if n == 7:
             ctx7 = build_score_ctx(n, god_civ, start_age_num, exclude_human=True)
-            add_rule(entrance,
+            gate(
                 lambda state, c=ctx7, p=points_needed:
                     count_points(state, player, c) >= p
             )
@@ -1531,7 +1924,7 @@ def set_scenario_age_and_point_rules(world) -> None:
         # (a floor, not a cap — player can advance further with more unlocks).
         # Scenario 32: the Mythic age floor exists only to build the Wonder, so
         # wonder_anyage_alt lets ≥5 Progressive Wonder items satisfy it instead.
-        add_rule(entrance, _make_scenario_rule(
+        gate(_make_scenario_rule(
             player, god_id, vanilla_civ,
             start_age_num, min_required_unlocks, is_myth_only,
             ctx, points_needed,
@@ -1542,7 +1935,7 @@ def set_scenario_age_and_point_rules(world) -> None:
         # Hard requirement: scenario 2 needs at least 1 age unlock
         # (must advance to Classical age to complete its objective)
         if n == 2:
-            add_rule(entrance,
+            gate(
                 lambda state, un=unlock_names:
                     count_civ_unlocks(state, player, un) >= 1
             )
@@ -1721,15 +2114,14 @@ def place_gems(world) -> None:
 
 
 def place_progressive_shop_info(world) -> None:
-    """Lock one Progressive Shop Info item at each shop's hint slot 1 location.
-    Shop A has no PSI button — only B/C/D get a PSI placement (via
-    `PROGRESSIVE_INFO_IDS`, which already excludes A)."""
+    """Lock one Progressive Shop Info item at each shop's hint slot 1 location,
+    skipping tiers whose button was removed by starting shop info."""
     if not world.gem_shop_enabled:
         return
     player     = world.player
     multiworld = world.multiworld
-    for tier, loc_id in PROGRESSIVE_INFO_IDS.items():
-        name = location_id_to_name.get(loc_id)
+    for tier in world.active_psi_tiers:
+        name = location_id_to_name.get(PROGRESSIVE_INFO_IDS[tier])
         if not name:
             continue
         loc  = multiworld.get_location(name, player)
@@ -1743,9 +2135,13 @@ def set_shop_rules(world) -> None:
         return
     player     = world.player
     multiworld = world.multiworld
-    threshold  = int(world.options.wins_to_open_shop.value)
+    threshold  = world.wins_to_open_shop_eff
+    active_ids = set(world.shop_active_item_ids)
 
-    # Tier access rules — Desert/Grass/Hades require N/2N/3N wins
+    # Tier access rules — Desert/Grass/Hades require N/2N/3N wins.  The client
+    # also opens a shop early once the open shops are down to their last
+    # button; logic ignores that (it depends on spending), so these win gates
+    # stay the conservative bound.
     tier_multipliers = {"B": 1, "C": 2, "D": 3}
     for tier_name, _disp, _item_obs, _hint_obs in SHOP_TIER_CONFIGS:
         multiplier = tier_multipliers.get(tier_name, 0)
@@ -1755,15 +2151,17 @@ def set_shop_rules(world) -> None:
         if required == 0:
             continue
         for loc_id in TIER_ITEM_IDS[tier_name]:
+            if loc_id not in active_ids:
+                continue
             name = location_id_to_name.get(loc_id)
             if name:
                 loc = multiworld.get_location(name, player)
                 set_rule(loc, lambda state, r=required: count_completed_scenarios(state, player) >= r)
-        # Also gate the progressive info location for this tier (only B/C/D
-        # have a PSI location; A is absent from PROGRESSIVE_INFO_IDS).
-        pi_id = PROGRESSIVE_INFO_IDS.get(tier_name)
-        if pi_id is None:
+        # Also gate the progressive info location for this tier, if its
+        # button wasn't removed by starting shop info.
+        if tier_name not in world.active_psi_tiers:
             continue
+        pi_id = PROGRESSIVE_INFO_IDS[tier_name]
         pi_name = location_id_to_name.get(pi_id)
         if pi_name:
             loc = multiworld.get_location(pi_name, player)
@@ -1794,7 +2192,7 @@ def set_shop_rules(world) -> None:
     # filler/trap, never useful).  Fall back to an empty set on older worlds.
     excluded_ids = set(getattr(world, "shop_excluded_ids", set()))
 
-    for loc_id in ALL_SHOP_ITEM_IDS:
+    for loc_id in world.shop_active_item_ids:
         name = location_id_to_name.get(loc_id)
         if not name:
             continue
@@ -1830,11 +2228,12 @@ def set_shop_rules(world) -> None:
     #
     # They DO get an access rule, though.  Shop E is the gem sink: it only
     # opens once the player can buy out every purchasable slot in shops A-D,
-    # which costs `len(SHOP_SLOT_ORDER)` gems.  Gems come 1-per-scenario-
+    # which costs `world.shop_ad_cost()` gems.  Gems come 1-per-scenario-
     # victory (see `generate_early`'s gem budget and `place_gems`), so the
     # win count is an exact proxy for the gem count.  Without this rule the
     # cards read as sphere-0 free checks to spoilers and trackers even though
-    # in-game they are the last thing a player can reach.
+    # in-game they are the last thing a player can reach.  Buttons removed by
+    # starting shop info / hints_in_shop don't count toward that cost.
     #
     # `count_completed_scenarios` ignores the Final section, so this is the
     # conservative count (it doesn't credit FOTT_31's gem).  Shop E only
@@ -1842,7 +2241,7 @@ def set_shop_rules(world) -> None:
     # least this many non-Final victories are available.
     shop_e_ids = getattr(world, "shop_e_active_ids", None) or set()
     if shop_e_ids:
-        ad_cost = len(SHOP_SLOT_ORDER)
+        ad_cost = world.shop_ad_cost()
         for loc_id in shop_e_ids:
             name = location_id_to_name.get(loc_id)
             if not name:

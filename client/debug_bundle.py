@@ -12,11 +12,11 @@ matching fact has had to be extracted by hand from playtest reports:
                               scenario keys / key rings, shop config
   * XS file identity       -- installed archipelago.xs / ap_init.xs /
                               ap_ai_init.xs hashed against the copies packaged
-                              in the apworld ("stale cached trigger" is a known
-                              failure class -- AoM also caches XS at launch, so
-                              a matching file on disk can still be stale in a
-                              running game; the AP_XS_BUILD token in the AI log
-                              says what the GAME actually compiled)
+                              in the apworld ("stale trigger" is a known failure
+                              class -- AoM compiles XS when a mission loads, so a
+                              mission already running keeps the scripts it
+                              loaded; the AP_XS_BUILD token in the AI log says
+                              what the GAME actually compiled)
   * AI echo log            -- tail + freshness of MythRetoldAIOutputPlayer12.txt,
                               the only channel the game has back to the client;
                               silent checks are almost always this pipeline
@@ -31,7 +31,7 @@ matching fact has had to be extracted by hand from playtest reports:
                               outdated mod sends objectives but lacks newer
                               triggers (relics), with no error anywhere
   * stray AP scripts       -- copies in the game install / mods that shadow the
-                              user folder's (stale AP_XS_BUILD after relaunch)
+                              user folder's (stale AP_XS_BUILD on fresh missions)
   * user.cfg              -- aiDebug / enableTriggerEcho present? Missing
                               lines kill ALL check detection with no error
   * progress               -- scenarios beaten, checks sent vs missing, items
@@ -360,6 +360,7 @@ def _options_section(ctx):
         "x_scenarios_threshold": gc.x_scenarios_threshold,
         "random_major_gods": gc.random_major_gods,
         "trap_percentage": getattr(gc, "trap_percentage", None),
+        "individual_location_logic": getattr(gc, "individual_location_logic", None),
         "gem_shop": gc.gem_shop_enabled,
         "wins_to_open_shop": gc.wins_to_open_shop,
         "shop_e_enabled": gc.shop_e_enabled,
@@ -742,7 +743,7 @@ def _ai_log_section(ctx):
         return out
     out["age_s"] = round(_now() - os.path.getmtime(path), 1)
     tokens = re.findall(
-        r"(AP_CHECK:\d+|AP_LOCKED:\w+|AP_SHOP:\w+|AP_TRAP_FIRED:|"
+        r"(AP_CHECK:\d+|AP_LOCKED:\w+|AP_LOCKED_KEY:\d+|AP_SHOP:\w+|AP_TRAP_FIRED:|"
         r"AP_QUEUED_SEEN:|AP_RAND_GP:\S*|AP_XS_BUILD:\S+|APAI startup\.|"
         r"APAI heartbeat\.)", text)
     counts = collections.Counter(t.split(":")[0].rstrip(".") for t in tokens)
@@ -751,7 +752,8 @@ def _ai_log_section(ctx):
     builds = [t for t in tokens if t.startswith("AP_XS_BUILD:")]
     out["last_xs_build_in_game"] = builds[-1] if builds else (
         "never seen -- the running game has not compiled this client "
-        "session's XS (stale cache, or no scenario launched since connect)")
+        "session's XS (no mission started since connect, or the mission was "
+        "loaded before connect)")
     # Compare against what this client session actually installed, so the
     # bundle states outright whether the game is running stale trigger XS.
     expected = getattr(gc, "xs_build_stamp", "") or ""
@@ -761,7 +763,8 @@ def _ai_log_section(ctx):
         out["xs_build_match"] = (
             "OK -- game is running this session's trigger XS" if seen == expected else
             f"STALE -- game is running build {seen}, this session installed {expected}; "
-            f"quit AoM to desktop and relaunch with the client connected")
+            f"restart the mission with the client connected; if it stays stale, check "
+            f"the stray AP scripts section")
     elif expected:
         out["xs_build_match"] = (
             "UNKNOWN -- no build stamp echoed yet; stale if a scenario has already run")
