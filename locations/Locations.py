@@ -2266,15 +2266,13 @@ VICTORY_LOCATIONS: dict[aomScenarioData, aomLocationData] = {
 }
 
 # Victory Bonus checks: extra checks a scenario's Victory pays out, created
-# per seed only when it has too few locations that can hold progression
+# per seed where fill needs room, mostly on the scenarios beatable at the start
 # (aomWorld._add_victory_bonus_locations).  Local ids 50-99 in each scenario's
-# id block (scenario checks must stay below 50); 32 (the goal) has none.  The client sends a Victory's bonus ids
-# with it and drops the ones this seed didn't create.
+# id block (scenario checks must stay below 50); 32 (the goal) has none.  The
+# client sends a Victory's bonus ids with it and drops the ones this seed
+# didn't create.
 VICTORY_BONUS_LOCAL_BASE = 50
 MAX_VICTORY_BONUS = 50
-# Bonus checks every Victory gets (3 items with its Gem) before any gets more;
-# past it only when the progression pool still needs room.
-VICTORY_BONUS_SOFT_CAP = 2
 VICTORY_BONUS_IDS: dict[aomScenarioData, list[int]] = {}
 for _scen in aomScenarioData:
     if _scen == aomScenarioData.FOTT_32:

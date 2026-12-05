@@ -137,6 +137,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections import Counter
 from typing import Any, Mapping
 
 from BaseClasses import Item, ItemClassification, Location
@@ -588,9 +589,14 @@ _SPHERE_ONE_BY_CAMPAIGN: dict[str, list[int]] = {
 # seeds instead of ~40%, and Egyptian/Norse ~1% instead of ~10%.
 _UNPICKED_CAMPAIGN_WEIGHT = 3.0
 
-# Spare progression-capable locations fill needs beyond the progression pool,
-# as a share of the pool; Victory Bonus checks top seeds up to it.
+# Fill's room needs, met by Victory Bonus checks
+# (aomWorld._add_victory_bonus_locations): progression-capable slots for the
+# whole progression pool plus this share of it, and a slot in logic at the
+# start for every gate item plus _START_ROOM_SPARE, up to _START_ROOM_MAX,
+# because fill places gate items last.
 _PROGRESSION_SLACK = 0.5
+_START_ROOM_SPARE = 2
+_START_ROOM_MAX = 8
 
 # Random gods come from at most one civ per this many kept scenarios (32
 # included), so small seeds carry fewer civs' unlock items.
@@ -1132,60 +1138,66 @@ class aomWorld(World):
             candidates = [g for g in pool if not (force and g == _VANILLA_GODS[n])] or pool
             self.god_assignments[n] = self.random.choice(candidates)
 
-    def _add_victory_bonus_locations(self, count: int = 0) -> int:
-        """Add up to `count` Victory Bonus checks to this seed's scenarios
-        (never 32), logically earliest first: those open at the start
-        (starting campaign plus starter key or ring), then by age-unlock floor
-        and point threshold.  Every scenario gets up to VICTORY_BONUS_SOFT_CAP,
-        dealt round-robin in that order; the rest go to the open-at-start
-        scenarios, up to MAX_VICTORY_BONUS each.  They sit in the scenario's
-        region, so they share its Victory's logic.
-        Returns how many were added."""
+    def _add_victory_bonus_locations(self, progression_pool: list, room: int) -> int:
+        """Give fill the room it needs with Victory Bonus checks: enough that
+        `room`, the seed's progression-capable slots, holds the progression
+        pool with _PROGRESSION_SLACK to spare, and that the start has a slot in
+        logic for every gate item (campaign unlock, Atlantis Key, key or key
+        ring) plus _START_ROOM_SPARE, up to _START_ROOM_MAX.  They are dealt
+        evenly to the scenarios beatable at the start (the easiest one if none
+        is).  A seed with fewer scenarios than the Max Scenarios default gives
+        every Victory at least one: each later Victory gets one, and a second
+        while the need past the start's share lasts.  A bonus check shares its
+        Victory's logic.  Returns how many."""
         from .locations.Scenarios import aomScenarioData
         self.victory_bonus_counts: dict[int, int] = {}
-        scenarios = [
-            s for s in aomScenarioData
-            if s != aomScenarioData.FOTT_32
-            and s.campaign not in self.disabled_campaigns
-            and s.global_number not in self.excluded_scenarios
-        ]
-        if count <= 0 or not scenarios:
-            return 0
-        start = self._starting_campaign()
-        keys = self.max_keys_on_keyrings
-        starter_keys = set(self.starter_scenario_key_ids)
+        start = Counter(it.name for it in self.multiworld.precollected_items[self.player]
+                        if it.advancement)
+        beatable, in_logic = self._logic(start, at_start=True)
+        kept = [s for s in aomScenarioData
+                if s != aomScenarioData.FOTT_32
+                and s.campaign not in self.disabled_campaigns
+                and s.global_number not in self.excluded_scenarios]
+        targets = [s for s in kept if s.global_number in beatable]
+        gate_types = (Items.Campaign, Items.FinalUnlock, Items.ScenarioKey, Items.KeyRing)
+        gates = sum(1 for it in progression_pool
+                    if isinstance(Items.NAME_TO_ITEM[it.name].type, gate_types))
+        start_room = sum(1 for loc in self._checks()
+                         if loc.id in in_logic and self._holds_progression(loc))
+        need = math.ceil(len(progression_pool) * (1 + _PROGRESSION_SLACK)) - room
+        start_min = 0
+        if targets:
+            start_min = max(0, min(gates + _START_ROOM_SPARE, _START_ROOM_MAX) - start_room)
+        else:
+            targets = sorted(kept, key=lambda s: Rules._SCENARIO_DATA[s.global_number][1:3])[:1]
+        later = []
+        if len(kept) < MaxScenarios.default:
+            later = [s for s in kept if s not in targets]
+            start_min = max(start_min, len(targets))
+        self.random.shuffle(targets)
+        self.random.shuffle(later)
+        deal = later + later[:max(0, need - start_min - len(later))]
+        n_start = min(max(need - len(deal), start_min), len(targets) * Locations.MAX_VICTORY_BONUS)
+        deal += [targets[k % len(targets)] for k in range(n_start)]
+        for scenario in deal:
+            i = self.victory_bonus_counts.get(scenario.global_number, 0)
+            loc_id = Locations.VICTORY_BONUS_IDS[scenario][i]
+            region = self.multiworld.get_region(scenario.region_name, self.player)
+            region.locations.append(
+                Location(self.player, Locations.location_id_to_name[loc_id], loc_id, region))
+            self.victory_bonus_counts[scenario.global_number] = i + 1
+        logger.info(f"AoMR: start room {start_room} for {gates} gate items; "
+                    f"Victory Bonus checks {len(deal)} {self.victory_bonus_counts}, "
+                    f"start {sorted(s.global_number for s in targets)}")
+        return len(deal)
 
-        def open_at_start(s) -> bool:
-            n = s.global_number
-            if s.campaign != start:
-                return False
-            if keys == 1:
-                return n not in self.scenario_to_key_id or self.scenario_to_key_id[n] in starter_keys
-            if keys >= 2:
-                return self.scenario_to_ring_item_id.get(n, self.starter_ring_item_id) == self.starter_ring_item_id
-            return True
-
-        self.random.shuffle(scenarios)
-        scenarios.sort(key=lambda s: (not open_at_start(s), *Rules._SCENARIO_DATA[s.global_number][1:3]))
-        early = [s for s in scenarios if open_at_start(s)] or scenarios[:1]
-        count = min(count, len(scenarios) * Locations.MAX_VICTORY_BONUS)
-        added = 0
-        for cap, cycle in ((Locations.VICTORY_BONUS_SOFT_CAP, scenarios),
-                           (Locations.MAX_VICTORY_BONUS, early),
-                           (Locations.MAX_VICTORY_BONUS, scenarios)):
-            while added < count and any(
-                    self.victory_bonus_counts.get(s.global_number, 0) < cap for s in cycle):
-                for scenario in cycle:
-                    k = self.victory_bonus_counts.get(scenario.global_number, 0)
-                    if added == count or k >= cap:
-                        continue
-                    loc_id = Locations.VICTORY_BONUS_IDS[scenario][k]
-                    region = self.multiworld.get_region(scenario.region_name, self.player)
-                    region.locations.append(
-                        Location(self.player, Locations.location_id_to_name[loc_id], loc_id, region))
-                    self.victory_bonus_counts[scenario.global_number] = k + 1
-                    added += 1
-        return added
+    def _holds_progression(self, loc) -> bool:
+        """Whether fill may put a progression item on this check: not a Victory
+        that holds a Gem or the Victory item, nor one of 32's excluded objectives."""
+        if loc.scenario.global_number == 32:
+            return (loc.type != Locations.aomLocationType.VICTORY
+                    and loc.location_name not in Rules.FOTT_32_FILLER_OBJECTIVES)
+        return loc.type != Locations.aomLocationType.VICTORY or not self.gem_shop_enabled
 
     def shop_ad_cost(self) -> int:
         """Gems needed to buy every remaining A-D button (Shop E unlock)."""
@@ -1903,6 +1915,58 @@ class aomWorld(World):
             )
             self.options.x_scenarios.value = max_reach
 
+    def _checks(self) -> list:
+        """This seed's scenario checks: every location of a kept scenario but
+        its Completion event (relics with relicsanity, optional objectives
+        when on), not counting Victory Bonus checks."""
+        T = Locations.aomLocationType
+        return [loc for loc in Locations.aomLocationData
+                if loc.type != T.COMPLETION
+                and loc.scenario.campaign not in self.disabled_campaigns
+                and loc.scenario.global_number not in self.excluded_scenarios
+                and (self.relicsanity_enabled or loc.type != T.RELIC)
+                and (self.optional_objectives_enabled or loc.type != T.OPTIONAL_OBJECTIVE)]
+
+    def _logic(self, counts: Mapping[str, int], at_start: bool = False) -> tuple[frozenset, frozenset]:
+        """The scenarios beatable and the checks in logic holding `counts`,
+        replaying Rules: campaign unlocks, keys or key rings, the age, military
+        and points gates, and per-check requirements.  The Final section
+        counts as open, or with `at_start` only if its own rule opens it then."""
+        mode = self._final_mode()
+        unlocked = {it.type.vanilla_campaign.id: counts.get(it.item_name, 0) > 0
+                    for it in Items.aomItemData if isinstance(it.type, Items.Campaign)}
+        unlocked[Campaigns.aomCampaignData.FOTT_FINAL.id] = (
+            not at_start
+            or mode == FinalScenarios.option_always_open
+            or (mode == FinalScenarios.option_beat_x_scenarios
+                and int(self.options.x_scenarios.value) == 0)
+            or (mode == FinalScenarios.option_atlantis_key
+                and counts.get(Items.aomItemData.ATLANTIS_KEY.item_name, 0) > 0))
+        keys = self.max_keys_on_keyrings
+        gate_of = (self.scenario_to_key_id if keys == 1
+                   else self.scenario_to_ring_item_id if keys >= 2 else {})
+        held = {g for g in set(gate_of.values()) if counts.get(Items.item_id_to_name[g], 0) > 0}
+        gods = self.god_assignments or {}
+        trap_pct = int(self.options.trap_percentage.value)
+        entry: dict = {}
+        scen = Rules.compute_scenarios_in_logic(
+            received_counts=dict(counts), god_assignments=gods,
+            campaign_unlocked_by_id=unlocked, scenario_to_gate_id=gate_of,
+            held_gate_ids=held, max_keys_on_keyrings=keys,
+            disabled_campaign_ids={c.id for c in self.disabled_campaigns},
+            minor_god_assignments=self.minor_god_assignments,
+            trap_percentage=trap_pct, excluded_scenario_numbers=self.excluded_scenarios,
+            multiworld_scale=self.points_scale, entry_ok_out=entry)
+        tagged = Rules.compute_locations_in_logic(
+            dict(counts), gods, entry, minor_god_assignments=self.minor_god_assignments,
+            trap_percentage=trap_pct, multiworld_scale=self.points_scale,
+        ) if self.options.individual_location_logic.value else {}
+        beatable = frozenset(n for n, ok in scen.items() if ok)
+        return beatable, frozenset(
+            loc.id for loc in self._checks()
+            if loc.scenario.global_number in entry
+            and tagged.get(loc.id, loc.scenario.global_number in beatable))
+
     def _split_civ_items(self, progression_pool: list, groups: tuple = ()) -> list[str]:
         """Per civ, keep as progression only the Age Unlocks its kept scenarios
         need: the fewest copies that keep each of them, and each of their
@@ -1916,42 +1980,26 @@ class aomWorld(World):
         by_civ: dict[str, list[int]] = {}
         for s in aomScenarioData:
             n = s.global_number
-            if s.campaign in self.disabled_campaigns or n in self.excluded_scenarios                     or n not in Rules._SCENARIO_DATA:
+            if (s.campaign in self.disabled_campaigns or n in self.excluded_scenarios
+                    or n not in Rules._SCENARIO_DATA):
                 continue
             civ = Rules._GOD_TO_CIV.get(gods.get(n) or Rules._VANILLA_GODS[n], "Greek")
             by_civ.setdefault(civ, []).append(n)
         precollected = [i for i in self.multiworld.precollected_items[self.player] if i.advancement]
-        tally: dict[str, int] = {}
-        for it in progression_pool + precollected:
-            tally[it.name] = tally.get(it.name, 0) + 1
-        loc_scen = {loc.id: loc.scenario.global_number for loc in Rules._LOCATION_REQS}
-        unlocked = {c.id: c not in self.disabled_campaigns for c in Campaigns.aomCampaignData}
-        trap_pct = int(self.options.trap_percentage.value)
-
-        def in_logic(counts: dict) -> set:
-            entry: dict = {}
-            scen = Rules.compute_scenarios_in_logic(
-                received_counts=counts, god_assignments=gods,
-                campaign_unlocked_by_id=unlocked, scenario_to_gate_id={},
-                held_gate_ids=set(), max_keys_on_keyrings=0,
-                disabled_campaign_ids={c.id for c in self.disabled_campaigns},
-                minor_god_assignments=self.minor_god_assignments,
-                trap_percentage=trap_pct, excluded_scenario_numbers=self.excluded_scenarios,
-                multiworld_scale=self.points_scale, entry_ok_out=entry)
-            locs = Rules.compute_locations_in_logic(
-                counts, gods, entry, minor_god_assignments=self.minor_god_assignments,
-                trap_percentage=trap_pct, multiworld_scale=self.points_scale)
-            return {n for n, ok in scen.items() if ok} | {-i for i, ok in locs.items() if ok}
-
-        full = in_logic(tally)
+        tally = Counter(it.name for it in progression_pool + precollected)
+        scenario_of = {loc.id: loc.scenario.global_number for loc in self._checks()}
+        full_scens, full_checks = self._logic(tally)
         extras: list[str] = []
         kept: dict[str, int] = {}
         for civ, scens in by_civ.items():
             name = Rules._CIV_UNLOCK_NAMES[civ][0]
             pre = sum(1 for i in precollected if i.name == name)
             have = tally.get(name, 0)
-            need = {t for t in full if (t if t > 0 else loc_scen[-t]) in scens}
-            k = next((t for t in range(pre, have) if need <= in_logic({**tally, name: t})), have)
+            need = (full_scens & set(scens),
+                    frozenset(lid for lid in full_checks if scenario_of[lid] in scens))
+            k = next((t for t in range(pre, have)
+                      if all(want <= got for want, got in zip(need, self._logic({**tally, name: t})))),
+                     have)
             kept[civ] = k
             has_tc = any(n not in Rules._SCENARIO_NO_TC for n in scens)
 
@@ -2449,78 +2497,6 @@ class aomWorld(World):
         ]:
             filler_groups.setdefault(type(tech_item.type), []).append(tech_item.item_name)
 
-        civ_extras = self._split_civ_items(progression_pool, (useful_groups, filler_groups))
-
-        # Visible location count:
-        #   Campaign non-COMPLETION locations minus the locations Rules.py locks
-        #   to fixed items (which therefore can't hold pool items).
-        #
-        # Always-locked: scenario 32 Victory is locked to the Victory item.
-        # Gem-shop-locked (when enabled): every other Victory location holds a
-        #   Gem (place_gems) and every Progressive Info hint slot holds a
-        #   Progressive Shop Info item (place_progressive_shop_info).
-        # The 60 shop item slots remain free fill targets.
-        gem_shop_on = self.gem_shop_enabled
-        disabled_campaigns = self.disabled_campaigns
-        relicsanity_on = self.relicsanity_enabled
-        optional_objectives_on = self.optional_objectives_enabled
-        excluded_scenarios = self.excluded_scenarios
-        visible_location_count = (
-            sum(1 for loc in Locations.aomLocationData
-                if loc.type != Locations.aomLocationType.COMPLETION
-                and loc.scenario.campaign not in disabled_campaigns
-                and loc.scenario.global_number not in excluded_scenarios
-                and (relicsanity_on or loc.type != Locations.aomLocationType.RELIC)
-                and (optional_objectives_on or loc.type != Locations.aomLocationType.OPTIONAL_OBJECTIVE))
-            - 1  # scenario 32 Victory is always locked to the Victory item
-        )
-        if gem_shop_on:
-            # Subtract the remaining Victory locations — Rules.place_gems locks
-            # every Victory except scenario 32 (which is already subtracted above).
-            # When start_inventory_from_pool requested N Gems, place_gems skips
-            # N Victories so they become free-fill — reduce the locked count
-            # by N to keep visible_location_count consistent.
-            locked_gem_count = sum(
-                1 for loc in Locations.aomLocationData
-                if loc.type == Locations.aomLocationType.VICTORY
-                and loc.scenario.campaign not in disabled_campaigns
-                and loc.scenario.global_number not in excluded_scenarios
-            ) - 1
-            _n_starting_gems = int(getattr(self, "starting_gems_from_pool", 0))
-            locked_gem_count = max(0, locked_gem_count - _n_starting_gems)
-            visible_location_count -= locked_gem_count
-            # Active shop item slots (60 at full size) are free fill targets.
-            visible_location_count += len(self.shop_active_item_ids)
-            # Progressive Shop Info hint slots are locked by
-            # Rules.place_progressive_shop_info — do NOT add them.
-            # Shop E card locations are fully force-placed by
-            # `Rules.place_shop_e_items` (4 useful + 44 filler drawn off the
-            # top of the useful/filler pools) so they do NOT contribute to
-            # visible_location_count and their items don't enter `itempool`.
-
-        # Progression-legal location count: scenario locations that can host
-        # progression items, plus only the shop slots that allow progression
-        # (per max_progression_items_in_each_shop; Marsh tier never allows
-        # progression). visible_location_count above includes ALL 60 shop
-        # slots, which masks the real squeeze when shops forbid progression —
-        # so we re-check here with the tighter count and fail early with a
-        # clear message instead of dying inside Fill.
-        progression_legal_count = (
-            sum(1 for loc in Locations.aomLocationData
-                if loc.type != Locations.aomLocationType.COMPLETION
-                and loc.scenario.campaign not in disabled_campaigns
-                and loc.scenario.global_number not in excluded_scenarios
-                and (relicsanity_on or loc.type != Locations.aomLocationType.RELIC)
-                and (optional_objectives_on or loc.type != Locations.aomLocationType.OPTIONAL_OBJECTIVE))
-            - 1  # scenario 32 Victory locked to Victory item
-            - len(Rules.FOTT_32_FILLER_OBJECTIVES)  # EXCLUDED by exclude_scenario_32_locations
-        )
-        if gem_shop_on:
-            progression_legal_count -= locked_gem_count
-            progression_legal_count += sum(
-                len(slots) for slots in self.shop_progression_slots.values()
-            )
-
         # Scenario unlock items.
         #   max_keys_on_keyrings == 0 -> nothing pushed (feature disabled).
         #   max_keys_on_keyrings == 1 -> one Scenario Key per active scenario
@@ -2546,15 +2522,57 @@ class aomWorld(World):
                 else:
                     progression_pool.append(ap_item)
 
-        # Too few progression-capable locations (small seeds, gem-locked
-        # Victories, filler-only shops): Victories pay out bonus checks until
-        # there is _PROGRESSION_SLACK headroom for fill to order the pool.
-        _bonus_needed = max(
-            0,
-            math.ceil(len(progression_pool) * (1 + _PROGRESSION_SLACK))
-            - progression_legal_count,
-        )
-        _bonus = self._add_victory_bonus_locations(_bonus_needed)
+        civ_extras = self._split_civ_items(progression_pool, (useful_groups, filler_groups))
+
+        # Visible location count:
+        #   Campaign non-COMPLETION locations minus the locations Rules.py locks
+        #   to fixed items (which therefore can't hold pool items).
+        #
+        # Always-locked: scenario 32 Victory is locked to the Victory item.
+        # Gem-shop-locked (when enabled): every other Victory location holds a
+        #   Gem (place_gems) and every Progressive Info hint slot holds a
+        #   Progressive Shop Info item (place_progressive_shop_info).
+        # The 60 shop item slots remain free fill targets.
+        gem_shop_on = self.gem_shop_enabled
+        checks = self._checks()
+        visible_location_count = len(checks) - 1  # scenario 32 Victory holds the Victory item
+        if gem_shop_on:
+            # Subtract the remaining Victory locations — Rules.place_gems locks
+            # every Victory except scenario 32 (which is already subtracted above).
+            # When start_inventory_from_pool requested N Gems, place_gems skips
+            # N Victories so they become free-fill — reduce the locked count
+            # by N to keep visible_location_count consistent.
+            locked_gem_count = sum(1 for loc in checks
+                                   if loc.type == Locations.aomLocationType.VICTORY) - 1
+            _n_starting_gems = int(getattr(self, "starting_gems_from_pool", 0))
+            locked_gem_count = max(0, locked_gem_count - _n_starting_gems)
+            visible_location_count -= locked_gem_count
+            # Active shop item slots (60 at full size) are free fill targets.
+            visible_location_count += len(self.shop_active_item_ids)
+            # Progressive Shop Info hint slots are locked by
+            # Rules.place_progressive_shop_info — do NOT add them.
+            # Shop E card locations are fully force-placed by
+            # `Rules.place_shop_e_items` (4 useful + 44 filler drawn off the
+            # top of the useful/filler pools) so they do NOT contribute to
+            # visible_location_count and their items don't enter `itempool`.
+
+        # Progression-legal location count: scenario locations that can host
+        # progression items, plus only the shop slots that allow progression
+        # (per max_progression_items_in_each_shop; Marsh tier never allows
+        # progression). visible_location_count above includes ALL 60 shop
+        # slots, which masks the real squeeze when shops forbid progression —
+        # so we re-check here with the tighter count and fail early with a
+        # clear message instead of dying inside Fill.
+        progression_legal_count = (len(checks)
+                                   - 1  # scenario 32 Victory holds the Victory item
+                                   - len(Rules.FOTT_32_FILLER_OBJECTIVES))  # EXCLUDED by exclude_scenario_32_locations
+        if gem_shop_on:
+            progression_legal_count -= locked_gem_count
+            progression_legal_count += sum(
+                len(slots) for slots in self.shop_progression_slots.values()
+            )
+
+        _bonus = self._add_victory_bonus_locations(progression_pool, progression_legal_count)
         visible_location_count  += _bonus
         progression_legal_count += _bonus
 
@@ -2573,32 +2591,6 @@ class aomWorld(World):
                 f"raise max_progression_items_in_each_shop, enable relicsanity, "
                 f"or disable random_major_gods."
             )
-
-        # Full-accessibility fill needs spare reachable slots to seed sphere
-        # expansion: a pool that nearly fills every progression-legal slot can
-        # pass the count check above yet still deadlock Fill, because it can
-        # place the items but not ORDER them so every location stays reachable.
-        # This bites hardest with per-scenario keys (max_keys_on_keyrings == 1),
-        # which turn every scenario into its own gated progression item. Detect
-        # that regime and fail early with the actionable message instead of a
-        # late, opaque "FillError: No more spots to place N items". Gated to
-        # keys==1 + accessibility==full so configs that fill fine under minimal
-        # or with bundled keys (>=2) are never rejected.
-        _acc = getattr(self.options.accessibility, "current_key", "")
-        if _acc == "full" and self.max_keys_on_keyrings == 1:
-            _slack = progression_legal_count - len(progression_pool)
-            _need = max(2, progression_legal_count // 10)
-            if _slack < _need:
-                raise ValueError(
-                    f"AoMR: accessibility=full with max_keys_on_keyrings=1 leaves "
-                    f"only {_slack} spare progression-legal location(s) "
-                    f"(progression pool {len(progression_pool)} of "
-                    f"{progression_legal_count}; needs >= {_need}). Fill would "
-                    f"deadlock placing per-scenario keys. Fixes: raise "
-                    f"max_keys_on_keyrings to bundle keys onto rings, enable "
-                    f"relicsanity / optional objectives / more campaigns to add "
-                    f"locations, or set accessibility=minimal."
-                )
 
         # Nice-to-have civ items are progression while spare progression room
         # past the slack lasts (never adding Victory Bonus checks); the rest
