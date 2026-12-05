@@ -371,6 +371,7 @@ def _options_section(ctx):
         "disabled_campaigns": sorted(
             cnames.get(c, str(c))
             for c in (getattr(ctx, "_disabled_campaign_ids", set()) or set())),
+        "excluded_scenarios": [sn(s) for s in sorted(gc.excluded_scenarios)],
         "gods_per_scenario": {
             sn(sid): _GOD_NAMES.get(g, f"god {g}")
             for sid, g in sorted((gc.god_assignments or {}).items())},
@@ -1063,6 +1064,8 @@ def _render_report(m):
         p(f"disabled camps   : {', '.join(opts['disabled_campaigns'])}")
     if opts.get("excluded_civs"):
         p(f"excluded civs    : {', '.join(opts['excluded_civs'])}")
+    if opts.get("excluded_scenarios"):
+        p(f"removed scens    : {', '.join(opts['excluded_scenarios'])}")
     gods = opts.get("gods_per_scenario") or {}
     if gods:
         p("gods per scenario:")

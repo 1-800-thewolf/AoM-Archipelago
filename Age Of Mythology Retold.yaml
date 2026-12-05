@@ -245,52 +245,6 @@ Age Of Mythology Retold:
     random-high: 0 # random value weighted towards higher values
     random-range-0-10: 0 # random value between 0 and 10
 
-  starting_greek_age_unlocks:
-    # You cannot advance ages until you have received enough Progressive Age Unlock items. For each civilization:
-    #   1st unlock = Classical Age available
-    #   2nd unlock = Heroic Age available
-    #   3rd unlock = Mythic Age available
-    #
-    # Scenarios will not be in logic until you can reach a reasonable age to beat them.
-    # Starting with unlocks makes more scenarios accessible earlier and an easier experience.
-    #
-    # ---
-    #
-    # Number of Progressive Greek Age Unlock items with which to start:
-    #
-    # You can define additional values between the minimum and maximum values.
-    # Minimum value is 0
-    # Maximum value is 3
-    0: 50
-    random: 0
-    random-low: 0 # random value weighted towards lower values
-    random-high: 0 # random value weighted towards higher values
-    random-range-0-3: 0 # random value between 0 and 3
-
-  starting_egyptian_age_unlocks:
-    # Number of Progressive Egyptian Age Unlock items with which to start:
-    #
-    # You can define additional values between the minimum and maximum values.
-    # Minimum value is 0
-    # Maximum value is 3
-    0: 50
-    random: 0
-    random-low: 0 # random value weighted towards lower values
-    random-high: 0 # random value weighted towards higher values
-    random-range-0-3: 0 # random value between 0 and 3
-
-  starting_norse_age_unlocks:
-    # Number of Progressive Norse Age Unlock items with which to start:
-    #
-    # You can define additional values between the minimum and maximum values.
-    # Minimum value is 0
-    # Maximum value is 3
-    0: 50
-    random: 0
-    random-low: 0 # random value weighted towards lower values
-    random-high: 0 # random value weighted towards higher values
-    random-range-0-3: 0 # random value between 0 and 3
-
   #################
   # Final Section #
   #################
@@ -317,30 +271,32 @@ Age Of Mythology Retold:
     # You can define additional values between the minimum and maximum values.
     # Minimum value is 0
     # Maximum value is 30
-    12: 50
+    7: 50
     random: 0
     random-low: 0 # random value weighted towards lower values
     random-high: 0 # random value weighted towards higher values
     random-range-0-30: 0 # random value between 0 and 30
 
-  #############
-  # Item Pool #
-  #############
-  extra_final_mission_age_unlocks:
-    # Scenario 32 requires 3 Age Unlock items to reach the Mythic Age and build the Wonder.
-    # This adds extra copies of whichever civilization's Age Unlock corresponds to the god assigned to scenario 32 (Greek by default, or randomized if Random Major Gods is enabled). These replace filler items.
+  max_scenarios:
+    # The most scenarios your seed can hold, not counting 32. A Place in My Dreams (always in).
     #
-    # At the default of 1, there are 4 total copies of that unlock in the pool.
+    # If your enabled campaigns have more scenarios than this, a random selection of them is kept. The rest are removed: unplayable, grayed out, and with no items.
+    # The selection changes every seed, so you can turn on many campaigns and still play a short seed with variety.
+    # At least one scenario you can play from the start is always kept. 31. Welcome Back can be removed; 32 never is.
+    #
+    # Set to 47 to keep every scenario in your enabled campaigns.
     #
     # You can define additional values between the minimum and maximum values.
-    # Minimum value is 0
-    # Maximum value is 5
-    1: 50
+    # Minimum value is 1
+    # Maximum value is 47
+    10: 50
     random: 0
     random-low: 0 # random value weighted towards lower values
     random-high: 0 # random value weighted towards higher values
-    random-range-0-5: 0 # random value between 0 and 5
 
+  #############
+  # Item Pool #
+  #############
   hero_abilities:
     # Include custom hero special ability items in the item pool?
     #

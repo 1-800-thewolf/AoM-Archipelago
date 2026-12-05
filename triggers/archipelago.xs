@@ -3843,6 +3843,17 @@ void APCheckCampaignLock()
     // Campaign ID 0 means not yet derived â€" don't lock
     if (gAPCampaignId == 0) { return; }
 
+    // Removed from this seed (max_scenarios / exclude_scenario_30): refuse it
+    // whatever the campaign and key state.  APExcluded<id> is set by
+    // APInitScenarioKeys in aom_state.xs.
+    if (trQuestVarGet("APExcluded" + gAPScenarioId) > 0.5)
+    {
+        trShowWinPopup("This scenario is not in your Archipelago seed.", "taunts\037 not a wise decision but a decision nonetheless.mp3", true);
+        trExecuteOnAI(12, "APLockedKey_" + gAPScenarioId);
+        xsEnableRule("APLockedDelay");
+        return;
+    }
+
     bool hasUnlock = false;
     if (gAPCampaignId == 1 && gHasGreek == true) { hasUnlock = true; }
     if (gAPCampaignId == 2 && gHasEgyptian == true) { hasUnlock = true; }

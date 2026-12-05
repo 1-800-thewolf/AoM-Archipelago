@@ -1369,12 +1369,15 @@ def write_aom_state(ctx: AoMGameContext) -> None:
     # so XS can short-circuit.  When max == 1 the check is against the
     # per-scenario Scenario Key id; when max >= 2 the check is against the
     # Key Ring item id carrying that scenario (one ring receipt unlocks
-    # every scenario it bundles).
+    # every scenario it bundles).  Also sets APExcluded<scenarioId> = 1 for
+    # every scenario removed from the seed, which APCheckCampaignLock refuses.
     lines.append("")
     lines.append("void APInitScenarioKeys()")
     lines.append("{")
     mk = int(getattr(ctx, "max_keys_on_keyrings", 0))
     lines.append(f'    trQuestVarSet("APScenarioKeysActive", {1 if mk > 0 else 0});')
+    for sid in sorted(ctx.excluded_scenarios):
+        lines.append(f'    trQuestVarSet("APExcluded{sid}", 1);')
     if mk > 0 and ctx.scenario_to_key_id:
         scenario_to_ring = getattr(ctx, "scenario_to_ring_item_id", {}) or {}
         for sid, kid in sorted(ctx.scenario_to_key_id.items()):
@@ -2190,7 +2193,7 @@ def read_new_checks(ctx: AoMGameContext) -> list[int]:
     offset tracking would otherwise become misaligned.
 
     Deduplication is still handled by in-memory and persisted state:
-      - AP_CHECK / AP_SHOP -> sent_checks and server_known_checks
+      - AP_CHECK / AP_SHOP -> sent_checks
       - AP_TRAP_FIRED      -> trap_ack_nonce
       - AP_LOCKED          -> locked_warning_campaigns
       - AP_LOCKED_KEY      -> locked_warning_scenarios
@@ -2268,10 +2271,10 @@ def read_new_checks(ctx: AoMGameContext) -> list[int]:
                         _gate = ctx.scenario_to_key_id.get(sid)
                     else:
                         _gate = ctx.scenario_to_ring_item_id.get(sid)
-                    if _gate is None:
+                    if sid in ctx.excluded_scenarios or _gate is None:
                         logger.warning(
-                            f"Archipelago: {_scen_name} is excluded from this seed. "
-                            f"It has no key and can't be played."
+                            f"Archipelago: {_scen_name} isn't in this seed, so it can't be played. "
+                            f"The Scenarios tab lists the scenarios in your seed."
                         )
                     elif _gate in ctx.received_items:
                         logger.warning(
@@ -2349,7 +2352,10 @@ def read_new_checks(ctx: AoMGameContext) -> list[int]:
             if not m:
                 continue
             loc_id = int(m.group(1))
-            if loc_id not in ctx.sent_checks and loc_id not in ctx.server_known_checks:
+            # Not deduped against server_known_checks: a location another
+            # player's collect emptied must still reach sent_checks when you
+            # really complete it (beat-X counts victories from sent_checks).
+            if loc_id not in ctx.sent_checks:
                 new_checks.append(loc_id)
                 ctx.sent_checks.add(loc_id)
                 if loc_id == GOAL_VICTORY_LOCATION_ID:
@@ -2429,7 +2435,7 @@ def read_live_checks(ctx: AoMGameContext) -> list[int]:
         m = _LIVE_CHECK_RE.match(entry.name)
         if m and int(m.group(1)) == tag:
             loc_id = int(m.group(2))
-            if loc_id not in ctx.sent_checks and loc_id not in ctx.server_known_checks:
+            if loc_id not in ctx.sent_checks:
                 new_checks.append(loc_id)
                 ctx.sent_checks.add(loc_id)
                 if loc_id == GOAL_VICTORY_LOCATION_ID:

@@ -135,10 +135,11 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any, Mapping
 
-from BaseClasses import Item, ItemClassification
+from BaseClasses import Item, ItemClassification, Location
 try:
     from Options import OptionGroup
 except ImportError:
@@ -147,12 +148,13 @@ from worlds.AutoWorld import WebWorld, World
 from worlds.LauncherComponents import Component, Type, components, launch as launch_subprocess
 import worlds.LauncherComponents as components_module
 
-from .Options import (Random_Major_Gods, ForceDifferentGod, ExtraFinalMissionAgeUnlocks,
+from .Options import (Random_Major_Gods, ForceDifferentGod,
     AomOptions,
     FinalScenarios,
     HeroAbilities,
     StartingScenarios,
     XScenarios,
+    MaxScenarios,
     GreekMajorGods,
     EgyptianMajorGods,
     NorseMajorGods,
@@ -223,6 +225,7 @@ class aomWebWorld(WebWorld):
         OptionGroup("Final Section", [
             FinalScenarios,
             XScenarios,
+            MaxScenarios,
         ]),
         OptionGroup("Random Major Gods", [
             Random_Major_Gods,
@@ -238,7 +241,6 @@ class aomWebWorld(WebWorld):
             # MoreFrequentDLCGods,  # hidden from players; uncomment to re-expose
         ]),
         OptionGroup("Item Pool", [
-            ExtraFinalMissionAgeUnlocks,
             HeroAbilities,
             LocalFillerFrequency,
             GemsAsFiller,
@@ -581,6 +583,23 @@ _SPHERE_ONE_BY_CAMPAIGN: dict[str, list[int]] = {
     "GOLDEN_GIFT":   [604],
 }
 
+# max_scenarios pick weight for a scenario whose campaign has no pick yet
+# (others weigh 1).  At 3, all campaigns with 10 picks drop Golden Gift ~13% of
+# seeds instead of ~40%, and Egyptian/Norse ~1% instead of ~10%.
+_UNPICKED_CAMPAIGN_WEIGHT = 3.0
+
+# Spare progression-capable locations fill needs beyond the progression pool,
+# as a share of the pool; Victory Bonus checks top seeds up to it.
+_PROGRESSION_SLACK = 0.5
+
+# Random gods come from at most one civ per this many kept scenarios (32
+# included), so small seeds carry fewer civs' unlock items.
+_SCENARIOS_PER_CIV = 3
+
+# The first this many non-progression items are all useful before useful and
+# filler alternate, so small seeds still get useful items.
+_USEFUL_FIRST = 15
+
 
 # ---------------------------------------------------------------------------
 # Archaic-age units enabled by the scenario editor per vanilla god/civ.
@@ -779,53 +798,6 @@ class aomWorld(World):
         else:
             self.god_assignments = {}
 
-        # Effective civ exclusion: union of YAML-opted-out civs and civs that
-        # rolled zero scenario assignments under random_major_gods.  A civ with
-        # no scenarios assigned can still have its progression items (age
-        # unlocks, myth-unit progression, unit unlocks) added to the pool by
-        # the existing create_items logic — those items would be pure dead
-        # weight, eating progression-legal slots and tightening the squeeze.
-        # Treating those civs the same as YAML-excluded civs drops their
-        # items from the pool automatically.
-        if _rmg_on and self.god_assignments:
-            _assigned_civs = {
-                _civ_of_god_name(g) for g in self.god_assignments.values()
-            }
-            _all_civs = {"Greek", "Egyptian", "Norse", "Atlantean",
-                         "Chinese", "Japanese", "Aztec"}
-            _auto_excluded = (_all_civs - _assigned_civs) - set(self.excluded_civs)
-            self.effective_excluded_civs: frozenset[str] = frozenset(
-                self.excluded_civs | (_all_civs - _assigned_civs)
-            )
-            if _auto_excluded:
-                logger.info(
-                    "AoMR: auto-excluded civs with zero scenario assignments "
-                    f"under random_major_gods: {sorted(_auto_excluded)}. "
-                    "Their age unlocks, myth-unit progression, and unit "
-                    "items are dropped from the pool."
-                )
-        else:
-            self.effective_excluded_civs = frozenset(self.excluded_civs)
-        self.minor_god_assignments: dict[int, list] = self._generate_minor_god_assignments()
-        self.minor_god_full: dict[int, dict]        = _fill_missing_floor_minor_gods(
-            self._generate_minor_god_full(), self.god_assignments)
-        self.archaic_forbids: dict[int, list]       = self._generate_archaic_forbids()
-        self.gem_shop_enabled: bool = bool(self.options.gem_shop.value)
-
-        # Relicsanity flag — read once so Regions/Rules/create_items can branch on it.
-        self.relicsanity_enabled: bool = bool(self.options.relicsanity.value)
-
-        # Optional-objective-sanity flag — Regions.py filters OPTIONAL_OBJECTIVE
-        # locations out when off, and the location counts below honor it.
-        # HOTFIX: forced off until optional-objective checks are player-ready;
-        # restore `bool(self.options.optional_objectives_are_locations.value)`.
-        self.optional_objectives_enabled: bool = False
-
-        # Local-filler staging list: filler items destined for local-only
-        # placement are collected here during create_items, then placed by
-        # pre_fill via fast_fill into this player's own unfilled locations.
-        self.local_filler_items: list[Item] = []
-
         # Disabled-campaign set: campaigns can be opted out via YAML.
         # FOTT_FINAL is always enabled (its scenarios are the goal).
         #
@@ -873,28 +845,61 @@ class aomWorld(World):
         # Per-scenario exclusion set (global_numbers).  An excluded scenario
         # behaves like one in a disabled campaign: no region, no locations, no
         # scenario key, no completion event.  Every aomScenarioData loop that
-        # honors disabled_campaigns also skips these numbers.  Currently only
-        # scenario 30 ("All Is Not Lost") — the highest point gate — via the
-        # exclude_scenario_30 option (default on).
+        # honors disabled_campaigns also skips these numbers.  The client locks
+        # excluded scenarios in game (APExcluded<id>), so they can't be played
+        # even when their campaign is unlocked.
         from .locations.Scenarios import aomScenarioData as _ScenData
         self.excluded_scenarios: set[int] = set()
-        # Scenario 30 ("All Is Not Lost") is the highest point gate.  When
-        # exclude_scenario_30 is on we keep it out of progression, but HOW
-        # depends on whether scenario keys are in use:
-        #   * keys on  -> no key is generated for it, so it is unreachable;
-        #     fully exclude it (no region/locations/completion/key).
-        #   * keys off -> access is governed only by the campaign-unlock item,
-        #     which can't gate a single scenario, so the player can always
-        #     launch it.  Keep its locations but force them filler-only (see
-        #     filler_only_scenarios) so no progression is ever required behind
-        #     it and beating it just yields filler.
-        self.filler_only_scenarios: set[int] = set()
-        if bool(self.options.exclude_scenario_30.value) and \
-                _ScenData.FOTT_30.campaign not in self.disabled_campaigns:
-            if int(self.options.max_keys_on_keyrings.value) > 0:
-                self.excluded_scenarios.add(_ScenData.FOTT_30.global_number)
-            else:
-                self.filler_only_scenarios.add(_ScenData.FOTT_30.global_number)
+        if bool(self.options.exclude_scenario_30.value):
+            self.excluded_scenarios.add(_ScenData.FOTT_30.global_number)
+        self._pick_scenarios()
+        if _rmg_on:
+            self._concentrate_civs()
+
+        # Effective civ exclusion: union of YAML-opted-out civs and civs that
+        # play none of this seed's scenarios.  Such a civ's progression items
+        # (age unlocks, myth-unit progression, unit unlocks) would be pure dead
+        # weight, eating progression-legal slots and tightening the squeeze, so
+        # create_items drops them like YAML-excluded civs.  With
+        # random_major_gods off each scenario plays its vanilla god.
+        _seed_gods = self.god_assignments if _rmg_on else _VANILLA_GODS
+        _assigned_civs = {
+            _civ_of_god_name(_seed_gods[s.global_number]) for s in _ScenData
+            if s.campaign not in self.disabled_campaigns
+            and s.global_number not in self.excluded_scenarios
+            and s.global_number in _seed_gods
+        }
+        _all_civs = {"Greek", "Egyptian", "Norse", "Atlantean",
+                     "Chinese", "Japanese", "Aztec"}
+        _auto_excluded = (_all_civs - _assigned_civs) - set(self.excluded_civs)
+        self.effective_excluded_civs: frozenset[str] = frozenset(
+            self.excluded_civs | (_all_civs - _assigned_civs)
+        )
+        if _auto_excluded:
+            logger.info(
+                "AoMR: auto-excluded civs that play none of this seed's "
+                f"scenarios: {sorted(_auto_excluded)}. Their age unlocks, "
+                "myth-unit progression, and unit items are dropped from the pool."
+            )
+        self.minor_god_assignments: dict[int, list] = self._generate_minor_god_assignments()
+        self.minor_god_full: dict[int, dict]        = _fill_missing_floor_minor_gods(
+            self._generate_minor_god_full(), self.god_assignments)
+        self.archaic_forbids: dict[int, list]       = self._generate_archaic_forbids()
+        self.gem_shop_enabled: bool = bool(self.options.gem_shop.value)
+
+        # Relicsanity flag — read once so Regions/Rules/create_items can branch on it.
+        self.relicsanity_enabled: bool = bool(self.options.relicsanity.value)
+
+        # Optional-objective-sanity flag — Regions.py filters OPTIONAL_OBJECTIVE
+        # locations out when off, and the location counts below honor it.
+        # HOTFIX: forced off until optional-objective checks are player-ready;
+        # restore `bool(self.options.optional_objectives_are_locations.value)`.
+        self.optional_objectives_enabled: bool = False
+
+        # Local-filler staging list: filler items destined for local-only
+        # placement are collected here during create_items, then placed by
+        # pre_fill via fast_fill into this player's own unfilled locations.
+        self.local_filler_items: list[Item] = []
 
         # Shop generation.  Sized by the seed's gem count, so it runs after the
         # campaign / scenario exclusions.  Everything before
@@ -905,9 +910,12 @@ class aomWorld(World):
             if s != _ScenData.FOTT_32
             and s.campaign not in self.disabled_campaigns
             and s.global_number not in self.excluded_scenarios
-            and s.global_number not in self.filler_only_scenarios
         )
         self.shop_small_seed: bool = self.shop_gem_count <= Locations.SMALL_SEED_MAX_GEMS
+        # Small seeds open only as many shops as can each offer 2+ buttons.
+        self.shop_open_tiers: int = len(Locations.PROGRESSIVE_INFO_TIERS)
+        if self.shop_small_seed:
+            self.shop_open_tiers = min(self.shop_open_tiers, max(1, self.shop_gem_count // 2))
         self.shop_scale: float = min(1.0, self.shop_gem_count / Locations.SHOP_FULL_SCALE_GEMS)
         self.wins_to_open_shop_eff: int = self._effective_wins_to_open_shop()
 
@@ -934,6 +942,10 @@ class aomWorld(World):
             _free_psi = 0
             if self.shop_small_seed:
                 _free_psi = min(3, 1 + (Locations.SMALL_SEED_MAX_GEMS - self.shop_gem_count) // 4)
+            if self.shop_gem_count < len(Locations.PROGRESSIVE_INFO_TIERS) + 1:
+                # So few gems that every button should sell items.
+                _free_psi = len(Locations.PROGRESSIVE_INFO_TIERS)
+            _free_psi = max(_free_psi, len(Locations.PROGRESSIVE_INFO_TIERS) - self.shop_open_tiers)
             n_psi = min(len(self.active_psi_tiers), max(_free_psi, _opt_psi + _pool_psi + _si_psi))
             self.starting_psi_to_precollect = max(0, n_psi - _si_psi)
             removed_psi_tiers = list(reversed(self.active_psi_tiers))[:n_psi]
@@ -1054,6 +1066,126 @@ class aomWorld(World):
         # A-D slot plus every E card.  Must run after gem_shop_enabled and
         # disabled_campaigns are settled.
         self._generate_shop_e()
+
+    def _pick_scenarios(self) -> None:
+        """max_scenarios: keep a random subset of the eligible scenarios
+        (every enabled, non-excluded one but 32, which is always kept) and add
+        the rest to excluded_scenarios.  One scenario playable from the start
+        is always kept; every other pick is uniform per scenario, except that
+        scenarios from a campaign with no pick yet weigh _UNPICKED_CAMPAIGN_WEIGHT,
+        so whole campaigns drop out less often.  A campaign left with no
+        scenario is disabled like a YAML-disabled one."""
+        from .locations.Scenarios import aomScenarioData
+        eligible = [
+            s for s in aomScenarioData
+            if s != aomScenarioData.FOTT_32
+            and s.campaign not in self.disabled_campaigns
+            and s.global_number not in self.excluded_scenarios
+        ]
+        cap = int(self.options.max_scenarios.value)
+        if len(eligible) <= cap:
+            return
+        start = self._starting_campaign()
+        entries = [s for s in eligible
+                   if s.global_number in _SPHERE_ONE_BY_CAMPAIGN.get(start.name, [])]
+        if not entries:
+            _all_entries = {n for ids in _SPHERE_ONE_BY_CAMPAIGN.values() for n in ids}
+            entries = [s for s in eligible if s.global_number in _all_entries]
+        picked = [self.random.choice(entries)] if entries else []
+        rest = [s for s in eligible if s not in picked]
+        while len(picked) < cap:
+            have = {s.campaign for s in picked}
+            weights = [
+                1.0 if s.campaign in have or s.campaign == Campaigns.aomCampaignData.FOTT_FINAL
+                else _UNPICKED_CAMPAIGN_WEIGHT
+                for s in rest
+            ]
+            choice = self.random.choices(rest, weights)[0]
+            picked.append(choice)
+            rest.remove(choice)
+        self.excluded_scenarios.update(s.global_number for s in rest)
+        kept_campaigns = {s.campaign for s in picked} | {Campaigns.aomCampaignData.FOTT_FINAL}
+        self.disabled_campaigns.update(s.campaign for s in rest if s.campaign not in kept_campaigns)
+        if start in self.disabled_campaigns and picked:
+            self._fallback_start_campaign = picked[0].campaign
+
+    def _concentrate_civs(self) -> None:
+        """Random gods: the kept scenarios play at most one civ per
+        _SCENARIOS_PER_CIV of them.  Keeps a random subset of the civs they
+        already play; scenarios outside it re-roll a god from it (never their
+        vanilla god under force_different_god)."""
+        from .locations.Scenarios import aomScenarioData
+        kept = [s.global_number for s in aomScenarioData
+                if s.campaign not in self.disabled_campaigns
+                and s.global_number not in self.excluded_scenarios
+                and s.global_number in self.god_assignments]
+        civs = sorted({_civ_of_god_name(self.god_assignments[n]) for n in kept})
+        limit = max(1, math.ceil(len(kept) / _SCENARIOS_PER_CIV))
+        if len(civs) <= limit:
+            return
+        chosen = set(self.random.sample(civs, limit))
+        pool = [g for g in sorted(self._allowed_god_ids) if _civ_of_god_name(g) in chosen]
+        force = bool(self.options.force_different_god.value)
+        for n in kept:
+            if _civ_of_god_name(self.god_assignments[n]) in chosen:
+                continue
+            candidates = [g for g in pool if not (force and g == _VANILLA_GODS[n])] or pool
+            self.god_assignments[n] = self.random.choice(candidates)
+
+    def _add_victory_bonus_locations(self, count: int = 0) -> int:
+        """Add up to `count` Victory Bonus checks to this seed's scenarios
+        (never 32), logically earliest first: those open at the start
+        (starting campaign plus starter key or ring), then by age-unlock floor
+        and point threshold.  Every scenario gets up to VICTORY_BONUS_SOFT_CAP,
+        dealt round-robin in that order; the rest go to the open-at-start
+        scenarios, up to MAX_VICTORY_BONUS each.  They sit in the scenario's
+        region, so they share its Victory's logic.
+        Returns how many were added."""
+        from .locations.Scenarios import aomScenarioData
+        self.victory_bonus_counts: dict[int, int] = {}
+        scenarios = [
+            s for s in aomScenarioData
+            if s != aomScenarioData.FOTT_32
+            and s.campaign not in self.disabled_campaigns
+            and s.global_number not in self.excluded_scenarios
+        ]
+        if count <= 0 or not scenarios:
+            return 0
+        start = self._starting_campaign()
+        keys = self.max_keys_on_keyrings
+        starter_keys = set(self.starter_scenario_key_ids)
+
+        def open_at_start(s) -> bool:
+            n = s.global_number
+            if s.campaign != start:
+                return False
+            if keys == 1:
+                return n not in self.scenario_to_key_id or self.scenario_to_key_id[n] in starter_keys
+            if keys >= 2:
+                return self.scenario_to_ring_item_id.get(n, self.starter_ring_item_id) == self.starter_ring_item_id
+            return True
+
+        self.random.shuffle(scenarios)
+        scenarios.sort(key=lambda s: (not open_at_start(s), *Rules._SCENARIO_DATA[s.global_number][1:3]))
+        early = [s for s in scenarios if open_at_start(s)] or scenarios[:1]
+        count = min(count, len(scenarios) * Locations.MAX_VICTORY_BONUS)
+        added = 0
+        for cap, cycle in ((Locations.VICTORY_BONUS_SOFT_CAP, scenarios),
+                           (Locations.MAX_VICTORY_BONUS, early),
+                           (Locations.MAX_VICTORY_BONUS, scenarios)):
+            while added < count and any(
+                    self.victory_bonus_counts.get(s.global_number, 0) < cap for s in cycle):
+                for scenario in cycle:
+                    k = self.victory_bonus_counts.get(scenario.global_number, 0)
+                    if added == count or k >= cap:
+                        continue
+                    loc_id = Locations.VICTORY_BONUS_IDS[scenario][k]
+                    region = self.multiworld.get_region(scenario.region_name, self.player)
+                    region.locations.append(
+                        Location(self.player, Locations.location_id_to_name[loc_id], loc_id, region))
+                    self.victory_bonus_counts[scenario.global_number] = k + 1
+                    added += 1
+        return added
 
     def shop_ad_cost(self) -> int:
         """Gems needed to buy every remaining A-D button (Shop E unlock)."""
@@ -1196,7 +1328,8 @@ class aomWorld(World):
     def _effective_wins_to_open_shop(self) -> int:
         """Wins between shop openings: SHOP_WINS_PER_TIER on a
         SHOP_FULL_SCALE_WINS-win seed, scaled down on smaller seeds and capped
-        so Shop D (3x) is always reachable in logic."""
+        so Shop D (3x) is always reachable in logic.  Under 3 wins that cap
+        can't hold, so every shop opens at once (0)."""
         n = Locations.SHOP_WINS_PER_TIER
         from .locations.Scenarios import aomScenarioData
         from .locations.Campaigns import aomCampaignData
@@ -1206,44 +1339,71 @@ class aomWorld(World):
             and s.campaign != aomCampaignData.FOTT_FINAL
             and s.global_number not in self.excluded_scenarios
         )
+        if wins < 3:
+            return 0
         if wins < Locations.SHOP_FULL_SCALE_WINS:
             n = min(n, _round_half_up(n * wins / Locations.SHOP_FULL_SCALE_WINS))
         return max(1, min(n, wins // 3))
 
     def _plan_shop_layout(self) -> dict[str, tuple[int, int]]:
         """Per-tier (item_buttons, items) for this seed's gem count, adding the
-        matching item / mission-hint slots to removed_shop_slots.  Full size
-        from SHOP_FULL_SCALE_GEMS gems up; fewer gems scale item buttons, items
-        and mission hints down.  Small seeds have no Shop E, so they're padded
-        with item buttons until A-D holds exactly one button per gem.
+        matching item / mission-hint slots to removed_shop_slots.  Every open
+        shop holds ITEMS_PER_SHOP items.  Full size from SHOP_FULL_SCALE_GEMS
+        gems up; fewer gems scale item buttons and mission hints down.  Small
+        seeds have no Shop E: they open only
+        shop_open_tiers shops, give each at least 2 buttons, then pad or trim
+        item buttons until the open shops hold exactly one button per gem.
         Option-only: no RNG draws."""
         s = self.shop_scale
         hints_on = bool(self.options.hints_in_shop.value)
         tiers = [t for t, *_ in Locations.SHOP_TIER_CONFIGS]
+        open_tiers = tiers[:self.shop_open_tiers]
         item_btns: dict[str, int] = {}
         items: dict[str, int] = {}
         max_btns: dict[str, int] = {}
         for tier, _display, item_obs, hint_obs in Locations.SHOP_TIER_CONFIGS:
-            item_btns[tier] = max(1, _round_half_up(item_obs * s))
-            items[tier] = _round_half_up(Locations.ITEMS_PER_SHOP * s)
             max_btns[tier] = item_obs + Locations.SHOP_EXTRA_ITEM_SLOTS[tier]
-            keep_hints = _round_half_up((hint_obs - 1) * s) if hints_on else 0
+            item_btns[tier] = max(1, _round_half_up(item_obs * s)) if tier in open_tiers else 0
+            items[tier] = Locations.ITEMS_PER_SHOP
+            keep_hints = _round_half_up((hint_obs - 1) * s) if hints_on and tier in open_tiers else 0
             self.removed_shop_slots.update(
                 f"{tier}_HINT_{h}" for h in range(2 + keep_hints, hint_obs + 1)
             )
+
+        def hint_btns(t: str) -> int:
+            return sum(1 for sl in Locations.SHOP_SLOT_ORDER
+                       if sl.startswith(t + "_HINT_") and sl not in self.removed_shop_slots)
+
         if self.shop_small_seed:
-            hint_btns = sum(1 for sl in Locations.SHOP_SLOT_ORDER
-                            if "_HINT_" in sl and sl not in self.removed_shop_slots)
-            short = self.shop_gem_count - hint_btns - sum(item_btns.values())
+            least = min(2, self.shop_gem_count)
+            for t in open_tiers:
+                item_btns[t] = min(max_btns[t], max(item_btns[t], least - hint_btns(t)))
+            short = self.shop_gem_count - sum(hint_btns(t) + item_btns[t] for t in open_tiers)
             while short > 0:
-                room = [t for t in tiers if item_btns[t] < max_btns[t]]
+                room = [t for t in open_tiers if item_btns[t] < max_btns[t]]
                 if not room:
                     break
                 for t in room[:short]:
                     item_btns[t] += 1
                 short -= len(room[:short])
+            while short < 0:
+                cut = [t for t in reversed(open_tiers)
+                       if item_btns[t] > 1 and hint_btns(t) + item_btns[t] > least]
+                if cut:
+                    for t in cut[:-short]:
+                        item_btns[t] -= 1
+                    short += len(cut[:-short])
+                    continue
+                mission_hints = [sl for t in reversed(open_tiers) if hint_btns(t) + item_btns[t] > least
+                                 for sl in reversed(Locations.SHOP_SLOT_ORDER)
+                                 if sl.startswith(t + "_HINT_") and sl != t + "_HINT_1"
+                                 and sl not in self.removed_shop_slots]
+                if not mission_hints:
+                    break
+                self.removed_shop_slots.add(mission_hints[0])
+                short += 1
         for t in tiers:
-            items[t] = max(items[t], item_btns[t])
+            items[t] = max(items[t], item_btns[t]) if item_btns[t] else 0
         self.removed_shop_slots.update(
             f"{t}_ITEM_{i}" for t in tiers for i in range(item_btns[t] + 1, max_btns[t] + 1)
         )
@@ -1743,6 +1903,81 @@ class aomWorld(World):
             )
             self.options.x_scenarios.value = max_reach
 
+    def _split_civ_items(self, progression_pool: list, groups: tuple = ()) -> list[str]:
+        """Per civ, keep as progression only the Age Unlocks its kept scenarios
+        need: the fewest copies that keep each of them, and each of their
+        per-location checks, in logic with this pool.  Unit unlocks for tiers
+        no scenario of the civ reaches with those copies move out too.  Returns
+        the moved copies and units as nice-to-have extras, unless no copy could
+        ever help (none of the civ's scenarios has a town centre); unit unlocks
+        no copy could reach are dropped from every pool."""
+        from .locations.Scenarios import aomScenarioData
+        gods = self.god_assignments or {}
+        by_civ: dict[str, list[int]] = {}
+        for s in aomScenarioData:
+            n = s.global_number
+            if s.campaign in self.disabled_campaigns or n in self.excluded_scenarios                     or n not in Rules._SCENARIO_DATA:
+                continue
+            civ = Rules._GOD_TO_CIV.get(gods.get(n) or Rules._VANILLA_GODS[n], "Greek")
+            by_civ.setdefault(civ, []).append(n)
+        precollected = [i for i in self.multiworld.precollected_items[self.player] if i.advancement]
+        tally: dict[str, int] = {}
+        for it in progression_pool + precollected:
+            tally[it.name] = tally.get(it.name, 0) + 1
+        loc_scen = {loc.id: loc.scenario.global_number for loc in Rules._LOCATION_REQS}
+        unlocked = {c.id: c not in self.disabled_campaigns for c in Campaigns.aomCampaignData}
+        trap_pct = int(self.options.trap_percentage.value)
+
+        def in_logic(counts: dict) -> set:
+            entry: dict = {}
+            scen = Rules.compute_scenarios_in_logic(
+                received_counts=counts, god_assignments=gods,
+                campaign_unlocked_by_id=unlocked, scenario_to_gate_id={},
+                held_gate_ids=set(), max_keys_on_keyrings=0,
+                disabled_campaign_ids={c.id for c in self.disabled_campaigns},
+                minor_god_assignments=self.minor_god_assignments,
+                trap_percentage=trap_pct, excluded_scenario_numbers=self.excluded_scenarios,
+                multiworld_scale=self.points_scale, entry_ok_out=entry)
+            locs = Rules.compute_locations_in_logic(
+                counts, gods, entry, minor_god_assignments=self.minor_god_assignments,
+                trap_percentage=trap_pct, multiworld_scale=self.points_scale)
+            return {n for n, ok in scen.items() if ok} | {-i for i, ok in locs.items() if ok}
+
+        full = in_logic(tally)
+        extras: list[str] = []
+        kept: dict[str, int] = {}
+        for civ, scens in by_civ.items():
+            name = Rules._CIV_UNLOCK_NAMES[civ][0]
+            pre = sum(1 for i in precollected if i.name == name)
+            have = tally.get(name, 0)
+            need = {t for t in full if (t if t > 0 else loc_scen[-t]) in scens}
+            k = next((t for t in range(pre, have) if need <= in_logic({**tally, name: t})), have)
+            kept[civ] = k
+            has_tc = any(n not in Rules._SCENARIO_NO_TC for n in scens)
+
+            def reach(copies: int) -> int:
+                return max(max(Rules._SCENARIO_DATA[n][0] - 1, min(copies, 3),
+                               Rules._SCENARIO_AGE_CAP.get(n, 0)) for n in scens)
+            reach_logic = reach(k)
+            reach_max = max(reach_logic, 3 if has_tc else reach(0))
+            surplus = have - max(k, pre)
+            for _ in range(surplus):
+                progression_pool.remove(next(i for i in progression_pool if i.name == name))
+            if has_tc:
+                extras += [name] * surplus
+            for it in [i for i in progression_pool if Rules._UNIT_SCORE.get(i.name, ("",))[0] == civ]:
+                tier = Rules._UNIT_SCORE[it.name][1]
+                if tier > reach_logic:
+                    progression_pool.remove(it)
+                    if tier <= reach_max:
+                        extras.append(it.name)
+            for group in groups:
+                for names in group.values():
+                    names[:] = [n for n in names if Rules._UNIT_SCORE.get(n, ("",))[0] != civ
+                                or Rules._UNIT_SCORE[n][1] <= reach_max]
+        logger.info(f"AoMR: Age Unlocks needed per civ: {kept}; nice-to-have extras: {len(extras)}")
+        return extras
+
     def create_items(self) -> None:
         """
         Build the item pool.
@@ -2001,10 +2236,10 @@ class aomWorld(World):
                 continue
 
             # Civ-specific items — skip if that civ is excluded (YAML opt-out)
-            # OR if random_major_gods rolled zero scenarios for that civ
+            # OR if it plays none of this seed's scenarios
             # (dead-weight progression items eat scenario slots for nothing).
             # Generic items (starting-armys, heroes, resources) are never skipped.
-            if random_major_gods_on and self.effective_excluded_civs:
+            if self.effective_excluded_civs:
                 # Primary: items with a culture field (unit unlocks, myth unlocks, age unlocks)
                 _item_civ = getattr(item.type, "culture", None)
                 # Secondary: VillagerCarryCapacity encodes civ in unit_name ("VillagerGreek" etc.)
@@ -2151,32 +2386,14 @@ class aomWorld(World):
         if _extras > 0:
             useful_groups.setdefault(_pw_type, []).extend([_pw_name] * _extras)
 
-        # Age unlock items — 3 base copies per civ, precollecting starting unlocks
-        # Extra copies go to whichever civ is assigned to scenario 32
-        extra_final = int(self.options.extra_final_mission_age_unlocks.value)
-        scen32_god = self.god_assignments.get(32, 1) if self.god_assignments else 1
-        greek_extra = egyptian_extra = norse_extra = atlantean_extra = chinese_extra = japanese_extra = aztec_extra = 0
-        if scen32_god in (1, 2, 3, 13):       # Greek
-            greek_extra = extra_final
-        elif scen32_god in (4, 5, 6):         # Egyptian
-            egyptian_extra = extra_final
-        elif scen32_god in (10, 11, 12):      # Atlantean
-            atlantean_extra = extra_final
-        elif scen32_god in (15, 16, 17):      # Chinese
-            chinese_extra = extra_final
-        elif scen32_god in (18, 19, 20):      # Japanese
-            japanese_extra = extra_final
-        elif scen32_god in (21, 22, 23):      # Aztec
-            aztec_extra = extra_final
-        else:                                  # Norse (7, 8, 9, 14)
-            norse_extra = extra_final
-        # 4 base copies per civ: 1=Classical, 2=Heroic, 3=Mythic, 4=Titan.
+        # Age unlock items, precollecting starting unlocks.
+        # 4 copies per civ: 1=Classical, 2=Heroic, 3=Mythic, 4=Titan.
         # The 4th copy is the former per-civ Titan Age item, now folded into the
         # progressive track (see Items.AgeUnlock / Items.TitanAgeUnlock).
         age_unlock_config = [
-            (Items.aomItemData.GREEK_AGE_UNLOCK,    "Greek",    4 + greek_extra),
-            (Items.aomItemData.EGYPTIAN_AGE_UNLOCK, "Egyptian", 4 + egyptian_extra),
-            (Items.aomItemData.NORSE_AGE_UNLOCK,    "Norse",    4 + norse_extra),
+            (Items.aomItemData.GREEK_AGE_UNLOCK,    "Greek",    4),
+            (Items.aomItemData.EGYPTIAN_AGE_UNLOCK, "Egyptian", 4),
+            (Items.aomItemData.NORSE_AGE_UNLOCK,    "Norse",    4),
         ]
         # DLC-civ age unlocks.  Added when random_major_gods is on, OR when that
         # civ's native campaign is enabled — the New Atlantis scenarios are
@@ -2187,36 +2404,24 @@ class aomWorld(World):
         # campaign, so they ride solely on random_major_gods.
         if random_major_gods_on or _new_atlantis_in_pool:
             age_unlock_config.append(
-                (Items.aomItemData.ATLANTEAN_AGE_UNLOCK, "Atlantean", 4 + atlantean_extra)
+                (Items.aomItemData.ATLANTEAN_AGE_UNLOCK, "Atlantean", 4)
             )
         if random_major_gods_on or _pillars_in_pool:
             age_unlock_config.append(
-                (Items.aomItemData.CHINESE_AGE_UNLOCK, "Chinese", 4 + chinese_extra)
+                (Items.aomItemData.CHINESE_AGE_UNLOCK, "Chinese", 4)
             )
         if random_major_gods_on:
             age_unlock_config.append(
-                (Items.aomItemData.JAPANESE_AGE_UNLOCK, "Japanese", 4 + japanese_extra)
+                (Items.aomItemData.JAPANESE_AGE_UNLOCK, "Japanese", 4)
             )
             age_unlock_config.append(
-                (Items.aomItemData.AZTEC_AGE_UNLOCK, "Aztec", 4 + aztec_extra)
+                (Items.aomItemData.AZTEC_AGE_UNLOCK, "Aztec", 4)
             )
-        _new_atlantis_disabled = Campaigns.aomCampaignData.NEW_ATLANTIS in self.disabled_campaigns
         for item_data, culture, count in age_unlock_config:
-            # Skip age unlocks for civs excluded from the random major god pool.
-            #
-            # Atlantean carve-out: only needed when random_major_gods is OFF.
-            # With random_major_gods OFF, NA scenarios stay vanilla Atlantean and
-            # need Atlantean Age Unlocks to gate Classical/Heroic/Mythic — but in
-            # that mode `excluded_civs` is empty anyway, so this branch is a
-            # belt-and-suspenders no-op.  With random_major_gods ON, NA scenarios
-            # get assigned a god from the active civ pool (never Atlantean if
-            # Atlantean is excluded), and their rules use that god's age-unlock
-            # names — so Atlantean unlocks are dead weight and must be skipped.
+            # Skip age unlocks for civs that play none of this seed's
+            # scenarios (YAML-excluded, or never assigned / vanilla).
             if culture in self.effective_excluded_civs:
-                if not random_major_gods_on and culture == "Atlantean" and not _new_atlantis_disabled:
-                    pass  # keep Atlantean for NA when random gods are off
-                else:
-                    continue
+                continue
             precollect_n = starting_age_unlocks[culture]
             for i in range(count):
                 ap_item = self.create_item(item_data.item_name)
@@ -2244,6 +2449,8 @@ class aomWorld(World):
         ]:
             filler_groups.setdefault(type(tech_item.type), []).append(tech_item.item_name)
 
+        civ_extras = self._split_civ_items(progression_pool, (useful_groups, filler_groups))
+
         # Visible location count:
         #   Campaign non-COMPLETION locations minus the locations Rules.py locks
         #   to fixed items (which therefore can't hold pool items).
@@ -2258,7 +2465,6 @@ class aomWorld(World):
         relicsanity_on = self.relicsanity_enabled
         optional_objectives_on = self.optional_objectives_enabled
         excluded_scenarios = self.excluded_scenarios
-        filler_only_scenarios = self.filler_only_scenarios
         visible_location_count = (
             sum(1 for loc in Locations.aomLocationData
                 if loc.type != Locations.aomLocationType.COMPLETION
@@ -2279,7 +2485,6 @@ class aomWorld(World):
                 if loc.type == Locations.aomLocationType.VICTORY
                 and loc.scenario.campaign not in disabled_campaigns
                 and loc.scenario.global_number not in excluded_scenarios
-                and loc.scenario.global_number not in filler_only_scenarios
             ) - 1
             _n_starting_gems = int(getattr(self, "starting_gems_from_pool", 0))
             locked_gem_count = max(0, locked_gem_count - _n_starting_gems)
@@ -2292,12 +2497,6 @@ class aomWorld(World):
             # `Rules.place_shop_e_items` (4 useful + 44 filler drawn off the
             # top of the useful/filler pools) so they do NOT contribute to
             # visible_location_count and their items don't enter `itempool`.
-
-        if len(progression_pool) > visible_location_count:
-            raise ValueError(
-                f"Progression pool ({len(progression_pool)} items) exceeds "
-                f"visible location count ({visible_location_count})."
-            )
 
         # Progression-legal location count: scenario locations that can host
         # progression items, plus only the shop slots that allow progression
@@ -2314,24 +2513,13 @@ class aomWorld(World):
                 and (relicsanity_on or loc.type != Locations.aomLocationType.RELIC)
                 and (optional_objectives_on or loc.type != Locations.aomLocationType.OPTIONAL_OBJECTIVE))
             - 1  # scenario 32 Victory locked to Victory item
+            - len(Rules.FOTT_32_FILLER_OBJECTIVES)  # EXCLUDED by exclude_scenario_32_locations
         )
         if gem_shop_on:
             progression_legal_count -= locked_gem_count
             progression_legal_count += sum(
                 len(slots) for slots in self.shop_progression_slots.values()
             )
-
-        # Filler-only scenarios (exclude_scenario_30 with scenario keys off):
-        # their fillable locations are forced filler-only in Rules.py, so they
-        # can never host progression — drop them from the progression budget.
-        if filler_only_scenarios:
-            progression_legal_count -= sum(
-                1 for loc in Locations.aomLocationData
-                if loc.type != Locations.aomLocationType.COMPLETION
-                and loc.scenario.global_number in filler_only_scenarios
-                and loc.scenario.campaign not in disabled_campaigns
-                and (relicsanity_on or loc.type != Locations.aomLocationType.RELIC)
-                and (optional_objectives_on or loc.type != Locations.aomLocationType.OPTIONAL_OBJECTIVE))
 
         # Scenario unlock items.
         #   max_keys_on_keyrings == 0 -> nothing pushed (feature disabled).
@@ -2357,6 +2545,18 @@ class aomWorld(World):
                     self.multiworld.push_precollected(ap_item)
                 else:
                     progression_pool.append(ap_item)
+
+        # Too few progression-capable locations (small seeds, gem-locked
+        # Victories, filler-only shops): Victories pay out bonus checks until
+        # there is _PROGRESSION_SLACK headroom for fill to order the pool.
+        _bonus_needed = max(
+            0,
+            math.ceil(len(progression_pool) * (1 + _PROGRESSION_SLACK))
+            - progression_legal_count,
+        )
+        _bonus = self._add_victory_bonus_locations(_bonus_needed)
+        visible_location_count  += _bonus
+        progression_legal_count += _bonus
 
         if len(progression_pool) > progression_legal_count:
             raise ValueError(
@@ -2399,6 +2599,15 @@ class aomWorld(World):
                     f"relicsanity / optional objectives / more campaigns to add "
                     f"locations, or set accessibility=minimal."
                 )
+
+        # Nice-to-have civ items are progression while spare progression room
+        # past the slack lasts (never adding Victory Bonus checks); the rest
+        # lead the useful items and are placed as useful.
+        self.random.shuffle(civ_extras)
+        _room = max(0, progression_legal_count
+                    - math.ceil(len(progression_pool) * (1 + _PROGRESSION_SLACK)))
+        progression_pool.extend(self.create_item(n) for n in civ_extras[:_room])
+        civ_extras = civ_extras[_room:]
 
         # Trap cycle — deck-of-cards pool: every enabled trap type is shuffled,
         # popped one at a time, then the deck is reshuffled when empty so no
@@ -2484,6 +2693,7 @@ class aomWorld(World):
         all_useful = _deduped_useful
 
         self.random.shuffle(all_useful)
+        all_useful = civ_extras + all_useful
         self.random.shuffle(all_filler)
         self.random.shuffle(all_nonreinf_filler_inf)
 
@@ -2555,13 +2765,13 @@ class aomWorld(World):
             1 for lid in _filler_only_locs
             if lid not in _marsh_ids and lid not in _excluded_locs
         )
-        _excluded_count = len(_excluded_locs)
+        _excluded_count = len(_excluded_locs) + len(Rules.FOTT_32_FILLER_OBJECTIVES)
         # Safety buffer: AP's fill is not optimal — useful items can fail to
         # place even when the raw count fits, because filler items might grab
         # useful-capable slots before the last few useful items are placed.
         # Reserve ~10% of capacity as slack so the filler pool always has more
         # room than the strict filler-only demand.
-        _safety = max(18, (visible_location_count - len(progression_pool)) // 6)
+        _safety = (visible_location_count - len(progression_pool)) // 6
         useful_capacity = max(
             0,
             visible_location_count
@@ -2583,7 +2793,8 @@ class aomWorld(World):
             all_useful = all_useful[:useful_capacity]
 
         # Fill remaining slots in two phases:
-        #   Unique phase  (while either pool has items): 1:1 useful:filler alternation.
+        #   Unique phase  (while either pool has items): the first _USEFUL_FIRST
+        #     items are useful, then 1:1 useful:filler alternation.
         #     Useful exhausted mid-phase → draw filler that turn instead.
         #     Filler exhausted mid-phase → cycle infinite non-starting-army filler.
         #   Padding phase (both pools exhausted): pure filler from the infinite
@@ -2618,7 +2829,10 @@ class aomWorld(World):
                         if useful_trap_pct > 0 and self.random.randint(1, 100) <= useful_trap_pct:
                             itempool.append(self.create_item(_next_trap()))
                         else:
-                            itempool.append(self.create_item(useful_name))
+                            _useful_item = self.create_item(useful_name)
+                            if _useful_item.advancement:
+                                _useful_item.classification = ItemClassification.useful
+                            itempool.append(_useful_item)
                     else:
                         # Useful exhausted — draw filler instead
                         if f_idx < len(all_filler):
@@ -2641,7 +2855,7 @@ class aomWorld(World):
                         itempool.append(self.create_item(_next_trap()))
                     else:
                         itempool.append(self.create_item(filler_name))
-                want_useful = not want_useful
+                want_useful = u_idx < _USEFUL_FIRST or not want_useful
 
         # Human starting-army throttle (largest_starting_human_army_size): keep
         # tenths of the human starting-army items this seed actually drew
@@ -2748,13 +2962,8 @@ class aomWorld(World):
 
 
     def write_spoiler(self, spoiler_handle) -> None:
-        """Emit Key Ring legend into the spoiler log so the player can see
-        which scenarios each ring carries.  Only emits when
-        `max_keys_on_keyrings >= 2` (rings are actually in use)."""
-        if int(getattr(self, "max_keys_on_keyrings", 0)) < 2:
-            return
-        if not self.ring_item_id_to_scenarios:
-            return
+        """Emit the seed's scenario list (with Victory Bonus counts) and, when
+        `max_keys_on_keyrings >= 2`, the Key Ring legend into the spoiler log."""
         from .locations.Scenarios import aomScenarioData
         sid_to_display = {s.global_number: s.display_name for s in aomScenarioData}
 
@@ -2764,6 +2973,21 @@ class aomWorld(World):
             slot_label = f"{slot_label} ({player_name})"
         except Exception:
             pass
+
+        bonus = getattr(self, "victory_bonus_counts", {})
+        spoiler_handle.write(
+            f"\n\nAge of Mythology Retold — Scenarios in this seed ({slot_label}):\n"
+        )
+        for s in aomScenarioData:
+            if s.campaign in self.disabled_campaigns or s.global_number in self.excluded_scenarios:
+                continue
+            extra = f" (+{bonus[s.global_number]} Victory Bonus)" if bonus.get(s.global_number) else ""
+            spoiler_handle.write(f"  {s.display_name}{extra}\n")
+
+        if int(getattr(self, "max_keys_on_keyrings", 0)) < 2:
+            return
+        if not self.ring_item_id_to_scenarios:
+            return
 
         spoiler_handle.write(
             f"\n\nAge of Mythology Retold — Key Ring contents ({slot_label}):\n"
@@ -2808,7 +3032,7 @@ class aomWorld(World):
         data: dict = {
             "version_public": 0,
             "version_major":  2,
-            "version_minor":  4,
+            "version_minor":  5,
             "disabled_campaigns": [c.id for c in self.disabled_campaigns],
             "excluded_scenarios": sorted(getattr(self, "excluded_scenarios", set())),
             "points_scale":   float(getattr(self, "points_scale", 1.0)),
@@ -2819,8 +3043,13 @@ class aomWorld(World):
             "gem_shop":       self.gem_shop_enabled,
             "relicsanity":    self.relicsanity_enabled,
             "optional_objectives": self.optional_objectives_enabled,
-            "excluded_civs":  sorted(self.excluded_civs),
+            "excluded_civs":  sorted(self.effective_excluded_civs),
         }
+        # Every copy of this slot's items, wherever placed (Civilizations tab).
+        _items = [loc.item for loc in self.multiworld.get_filled_locations()]
+        _items += self.multiworld.precollected_items[self.player]
+        _codes = [it.code for it in _items if it.player == self.player and it.code is not None]
+        data["item_pool_counts"] = {str(c): _codes.count(c) for c in set(_codes)}
         # Victory gems the player can deduce from YAML settings alone.  Starting
         # gems free up random victories, so then none is knowable.
         gem_name = Items.aomItemData.GEM.item_name

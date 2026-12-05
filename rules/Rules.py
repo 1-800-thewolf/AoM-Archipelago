@@ -103,6 +103,7 @@ from ..locations.Locations import (
     aomLocationData,
     aomLocationType,
     VICTORY_LOCATIONS,
+    VICTORY_BONUS_IDS,
     ALL_PROGRESSIVE_INFO_IDS,
     SHOP_TIER_CONFIGS,
     TIER_ITEM_IDS,
@@ -1945,6 +1946,13 @@ def set_scenario_age_and_point_rules(world) -> None:
 # Scenario 32 exclusion
 # --------------------------------------------------
 
+FOTT_32_FILLER_OBJECTIVES: frozenset = frozenset({
+    "Advance to the Mythic Age and construct a Wonder.",
+    "Use the Blessing of Zeus God Power on Arkantos.",
+    "Defeat the Living Statue of Poseidon.",
+})
+
+
 def exclude_scenario_32_locations(world) -> None:
     """Mark the three FOTT_32 side-objectives ('construct a Wonder', 'Use the
     Blessing of Zeus God Power on Arkantos', and 'Defeat the Living Statue of
@@ -1961,50 +1969,13 @@ def exclude_scenario_32_locations(world) -> None:
     disabled_campaigns = getattr(world, "disabled_campaigns", set())
     if aomScenarioData.FOTT_32.campaign in disabled_campaigns:
         return
-    forced_filler_names = {
-        "Advance to the Mythic Age and construct a Wonder.",
-        "Use the Blessing of Zeus God Power on Arkantos.",
-        "Defeat the Living Statue of Poseidon.",
-    }
     for location_data in aomLocationData:
         if location_data.scenario != aomScenarioData.FOTT_32:
             continue
-        if location_data.location_name not in forced_filler_names:
+        if location_data.location_name not in FOTT_32_FILLER_OBJECTIVES:
             continue
         location = multiworld.get_location(location_data.global_name(), player)
         location.progress_type = LocationProgressType.EXCLUDED
-
-
-def set_filler_only_scenario_locations(world) -> None:
-    """exclude_scenario_30 with scenario keys OFF: the scenario stays reachable
-    (the campaign-unlock item can't gate a single scenario), so force every
-    fillable location inside it to hold filler/trap only.  This guarantees no
-    progression is ever required behind it — beating it just yields filler.
-    Mirrors the shop filler-only treatment in `set_shop_rules`.
-
-    Called from `set_rules`.
-    """
-    filler_only = getattr(world, "filler_only_scenarios", set())
-    if not filler_only:
-        return
-    player    = world.player
-    multiworld = world.multiworld
-    relicsanity_on = bool(getattr(world, "relicsanity_enabled", False))
-    optional_objectives_on = bool(getattr(world, "optional_objectives_enabled", False))
-    for location_data in aomLocationData:
-        if location_data.scenario.global_number not in filler_only:
-            continue
-        if location_data.type == aomLocationType.COMPLETION:
-            continue
-        if not relicsanity_on and location_data.type == aomLocationType.RELIC:
-            continue
-        if not optional_objectives_on and location_data.type == aomLocationType.OPTIONAL_OBJECTIVE:
-            continue
-        location = multiworld.get_location(location_data.global_name(), player)
-        location.progress_type = LocationProgressType.EXCLUDED
-        location.item_rule = lambda item: item.classification in (
-            ItemClassification.filler, ItemClassification.trap
-        )
 
 
 # --------------------------------------------------
@@ -2047,6 +2018,14 @@ def set_item_placement_restrictions(world) -> None:
         forbidden = campaign_to_forbidden.get(location_data.scenario.campaign.name)
         if forbidden:
             forbid_item(location, forbidden, player)
+    bonus_counts = getattr(world, "victory_bonus_counts", {})
+    for scenario, bonus_ids in VICTORY_BONUS_IDS.items():
+        forbidden = campaign_to_forbidden.get(scenario.campaign.name)
+        if not forbidden:
+            continue
+        for loc_id in bonus_ids[:bonus_counts.get(scenario.global_number, 0)]:
+            forbid_item(multiworld.get_location(location_id_to_name[loc_id], player),
+                        forbidden, player)
 
 
 # --------------------------------------------------
@@ -2088,13 +2067,11 @@ def place_gems(world) -> None:
     multiworld = world.multiworld
     disabled_campaigns = getattr(world, "disabled_campaigns", set())
     excluded_scenarios = getattr(world, "excluded_scenarios", set())
-    filler_only_scenarios = getattr(world, "filler_only_scenarios", set())
 
     eligible = [
         s for s in aomScenarioData
         if s != aomScenarioData.FOTT_32 and s.campaign not in disabled_campaigns
         and s.global_number not in excluded_scenarios
-        and s.global_number not in filler_only_scenarios
     ]
 
     # Pick which Victories to SKIP (swapped to free-fill).  Deterministic via
@@ -2297,7 +2274,6 @@ def set_rules(world) -> None:
     place_gems(world)
     place_progressive_shop_info(world)
     place_shop_e_items(world)
-    set_filler_only_scenario_locations(world)
     set_section_rules(world)
     set_scenario_age_and_point_rules(world)
     set_scenario_key_rules(world)

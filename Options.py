@@ -113,27 +113,31 @@ The Atlantis Key is shuffled randomly into the item pool. Finding it anywhere op
 class XScenarios(Range):
     """If Final Scenarios (above) is set to beat_x_scenarios, this is how many scenarios must be completed before you receive the Atlantis Key.
 
-You may beat any combination of scenarios from any activated campaigns. 
+You may beat any combination of scenarios from any activated campaigns.
 (46 requires beats all 30 Fall of the Trident, all 12 New Atlantis, and all 4 Golden Gift scenarios)
+Never more than the scenarios in your seed (see Max Scenarios below), not counting 31 and 32.
 ****Updated to 54 max for PoTG"""
 
     internal_name = "x_scenarios"
     display_name = "X Scenarios"
     range_start = 0
     range_end   = 54
-    default     = 12
+    default     = 7
 
 
-class ExtraFinalMissionAgeUnlocks(Range):
-    """Scenario 32 normally requires 3 Age Unlock items to reach the Mythic Age and build the Wonder. 
-This adds extra copies of whichever civilization's Age Unlock corresponds to the god assigned to scenario 32 (Greek by default, or randomized if Random Major gods is enabled).
+class MaxScenarios(Range):
+    """The most scenarios your seed can hold, not counting 32. A Place in My Dreams (always in).
 
-At the default of 1, there are 4 total copies of that unlock in the pool."""
-    internal_name = "extra_final_mission_age_unlocks"
-    display_name = "Extra Final Mission Age Unlocks"
-    range_start = 0
-    range_end   = 5
-    default     = 1
+If your enabled campaigns have more scenarios than this, a random selection of them is kept. The rest are removed: unplayable, grayed out, and with no items.
+The selection changes every seed, so you can turn on many campaigns and still play a short seed with variety.
+At least one scenario you can play from the start is always kept. 31. Welcome Back can be removed; 32 never is.
+
+Set to 47 to keep every scenario in your enabled campaigns."""
+    internal_name = "max_scenarios"
+    display_name = "Max Scenarios"
+    range_start = 1
+    range_end   = 47
+    default     = 10
 
 
 #################
@@ -147,7 +151,7 @@ class GemShop(Toggle):
     When enabled: beating scenarios earns Gems (currency). Spend them in the shop to receive items and hints.
     Gem Shop is accessible from the AoM AP Launcher window.
     Shop A is open from the start. Shops B, C and D open every 4 wins (sooner on smaller seeds), or early once the open shops are down to their last item.
-    Shops are smaller on seeds with fewer scenarios than the 3 Fall of the Trident campaigns. Seeds with 21 or fewer scenarios have one shop button per Gem and no Shop E.
+    Shops have fewer buttons on seeds with fewer scenarios than the 3 Fall of the Trident campaigns, but every open shop still sells 15 items. Seeds with 21 or fewer scenarios have one shop button per Gem, fewer shops, and no Shop E.
 
     When disabled: victories award random multiworld items instead of Gems and you can't enter the shop.
     """
@@ -196,6 +200,7 @@ class StartingShopInfo(Range):
 
 class Random_Major_Gods(Toggle):
     """Randomize the major god for each scenario at generation time. The assigned god determines which techs and minor gods are available.
+    Your scenarios draw from one civilization per 3 scenarios (counting 32), so short seeds focus on fewer civilizations.
     Think on your feet with this turned on."""
     internal_name = "random_major_gods"
     display_name = "Random Major gods"
@@ -469,7 +474,7 @@ class OptionalObjectivesAreLocations(Toggle):
 class ExcludeScenario30(Toggle):
     """Exclude scenario 30, "All Is Not Lost", from the world.
 
-When enabled, all locations in scenario 30 are filler.
+When enabled, scenario 30 is removed: it's unplayable, grayed out and has no items.
 """
     internal_name = "exclude_scenario_30"
     display_name  = "Exclude 30. All Is Not Lost"
@@ -534,6 +539,7 @@ class AomOptions(PerGameCommonOptions):
     starting_scenarios:                 StartingScenarios
     final_scenarios:                    FinalScenarios
     x_scenarios:                        XScenarios
+    max_scenarios:                      MaxScenarios
     random_major_gods:                  Random_Major_Gods
     force_different_god:                ForceDifferentGod
     shuffle_greek_major_gods:           GreekMajorGods
@@ -545,7 +551,6 @@ class AomOptions(PerGameCommonOptions):
     shuffle_aztec_major_gods:           AztecMajorGods
     disable_demeter_freyr:              DisableDemeterFreyr
     # more_frequent_dlc_gods:           MoreFrequentDLCGods  # hidden from players; uncomment to re-expose
-    extra_final_mission_age_unlocks:    ExtraFinalMissionAgeUnlocks
     hero_abilities:                     HeroAbilities
     local_filler_frequency:             LocalFillerFrequency
     trap_percentage:                    TrapPercentage

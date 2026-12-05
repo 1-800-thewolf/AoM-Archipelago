@@ -2265,6 +2265,32 @@ VICTORY_LOCATIONS: dict[aomScenarioData, aomLocationData] = {
     for location in TYPE_TO_LOCATIONS.get(aomLocationType.VICTORY, [])
 }
 
+# Victory Bonus checks: extra checks a scenario's Victory pays out, created
+# per seed only when it has too few locations that can hold progression
+# (aomWorld._add_victory_bonus_locations).  Local ids 50-99 in each scenario's
+# id block (scenario checks must stay below 50); 32 (the goal) has none.  The client sends a Victory's bonus ids
+# with it and drops the ones this seed didn't create.
+VICTORY_BONUS_LOCAL_BASE = 50
+MAX_VICTORY_BONUS = 50
+# Bonus checks every Victory gets (3 items with its Gem) before any gets more;
+# past it only when the progression pool still needs room.
+VICTORY_BONUS_SOFT_CAP = 2
+VICTORY_BONUS_IDS: dict[aomScenarioData, list[int]] = {}
+for _scen in aomScenarioData:
+    if _scen == aomScenarioData.FOTT_32:
+        continue
+    VICTORY_BONUS_IDS[_scen] = [
+        global_location_id(_scen.id, VICTORY_BONUS_LOCAL_BASE + _k)
+        for _k in range(MAX_VICTORY_BONUS)
+    ]
+    for _k, _loc_id in enumerate(VICTORY_BONUS_IDS[_scen], start=1):
+        _name = f"{_scen.display_name}: Victory Bonus {_k}"
+        location_name_to_id[_name] = _loc_id
+        location_id_to_name[_loc_id] = _name
+VICTORY_BONUS_ID_TO_SCENARIO: dict[int, aomScenarioData] = {
+    _loc_id: _scen for _scen, _ids in VICTORY_BONUS_IDS.items() for _loc_id in _ids
+}
+
 # UNUSED: never read outside this module. Kept (commented) — comment claims Rules.py
 # uses it but Rules.py iterates TYPE_TO_LOCATIONS directly.
 # # scenario → its single COMPLETION event.  Used by Rules.py to place locked
@@ -2326,7 +2352,8 @@ PROGRESSIVE_INFO_TIERS: tuple = ("A", "B", "C", "D")
 
 # Shop sizing.  SHOP_TIER_CONFIGS / ITEMS_PER_SHOP are the full-size layout,
 # used as-is from SHOP_FULL_SCALE_GEMS gems up (the 3 FotT campaigns).  Fewer
-# gems shrink item buttons, items and mission hints by gems / that.  Seeds at
+# gems shrink item buttons and mission hints by gems / that; every open shop
+# keeps ITEMS_PER_SHOP items.  Seeds at
 # or under SMALL_SEED_MAX_GEMS get no Shop E, free Progressive Shop Info, and
 # exactly one A-D button per gem (padded with item buttons, up to
 # SHOP_EXTRA_ITEM_SLOTS more per tier).  Shops B/C/D open SHOP_WINS_PER_TIER

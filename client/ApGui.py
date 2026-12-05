@@ -1499,6 +1499,7 @@ class AoMManager(GameManager):
         received_ids: list,
         excluded_civs,
         random_major_gods: bool,
+        pool_counts: dict | None = None,
     ) -> None:
         """Refresh the Civilizations tab.
 
@@ -1506,6 +1507,8 @@ class AoMManager(GameManager):
             received_ids:      Full list of received AP item IDs (may have duplicates).
             excluded_civs:     Civs absent from this seed (their sections are omitted).
             random_major_gods: Whether Atlantean items exist in this seed.
+            pool_counts:       Item ID -> copies in this seed (slot_data
+                               item_pool_counts); older seeds count the catalog.
         """
         def _update(dt):
             from ..items.Items import (
@@ -1642,20 +1645,27 @@ class AoMManager(GameManager):
                         parts.append(f"[color=444444] {name} [/color]")
                 return "  ".join(parts)
 
+            def _in_seed(it):
+                return pool_counts.get(it.id, 0) if pool_counts else 1
+
+            def _got(it):
+                return min(counts.get(it.id, 0), _in_seed(it))
+
             # --- Compute global missing count (no traps, no skip types) ----------
-            # Count every non-skip, non-trap catalog item that belongs to an
-            # active civ (or is generic), then subtract what's been received.
+            # Count every copy of each non-skip item in this seed's pool; older
+            # seeds count each catalog item of an active civ (or generic) once.
             all_countable = [
                 it for it in aomItemData
                 if not isinstance(it.type, _SKIP_TYPES)
                 and (
-                    _is_generic(it)
+                    pool_counts
+                    or _is_generic(it)
                     or _item_culture(it) in active_civs
                     or isinstance(it.type, AgeUnlock)
                 )
             ]
-            global_in_seed  = len(all_countable)
-            global_received = sum(1 for it in all_countable if it.id in received_s)
+            global_in_seed  = sum(_in_seed(it) for it in all_countable)
+            global_received = sum(_got(it) for it in all_countable)
             global_missing  = global_in_seed - global_received
 
             # --- Skeleton build (once per active-civ set) ----------------------
@@ -1776,10 +1786,8 @@ class AoMManager(GameManager):
                     _civset = _generic_items_all()
                 else:
                     _civset = _civ_items_all(civ)
-                _civ_total = sum(1 for it in _civset if not isinstance(it.type, _SKIP_TYPES))
-                _civ_recv  = sum(1 for it in _civset
-                                  if not isinstance(it.type, _SKIP_TYPES)
-                                  and counts.get(it.id, 0) > 0)
+                _civ_total = sum(_in_seed(it) for it in _civset if not isinstance(it.type, _SKIP_TYPES))
+                _civ_recv  = sum(_got(it) for it in _civset if not isinstance(it.type, _SKIP_TYPES))
                 _civ_pct   = (_civ_recv * 100 // _civ_total) if _civ_total > 0 else 0
                 strength[civ] = (_civ_recv, _civ_total, _civ_pct)
 

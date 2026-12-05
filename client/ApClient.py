@@ -904,7 +904,7 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
         #                     every generation-side option in the client.
         _display_checks = ctx.game_ctx.sent_checks | ctx.game_ctx.server_known_checks
         _pool_loc_ids   = ctx.missing_locations | ctx.checked_locations
-        from ..locations.Locations import SCENARIO_TO_LOCATIONS, aomLocationType
+        from ..locations.Locations import SCENARIO_TO_LOCATIONS, VICTORY_BONUS_IDS, aomLocationType
         from ..locations.Scenarios import aomScenarioData
         # Only check-worthy location types; COMPLETION locations are never checks.
         _check_types = (aomLocationType.OBJECTIVE, aomLocationType.VICTORY, aomLocationType.RELIC, aomLocationType.OPTIONAL_OBJECTIVE)
@@ -984,6 +984,12 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
                     st = "yellow"
                 rows.append((l.location_name, _kind_letter[_kind_order[l.type]], st,
                              loc_hints.get(l.id)))
+                if l.type == aomLocationType.VICTORY:
+                    for k, bid in enumerate(VICTORY_BONUS_IDS.get(scenario, ()), start=1):
+                        if bid in _pool_loc_ids:
+                            rows.append((f"Victory Bonus {k}", "V",
+                                         "found" if bid in _display_checks else st,
+                                         loc_hints.get(bid)))
             scenario_checks[sid] = rows
 
         ctx.ui.update_scenarios_view(
@@ -1002,6 +1008,7 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
             received_ids=received_ids,
             excluded_civs=excluded_civs,
             random_major_gods=random_major_gods,
+            pool_counts=getattr(ctx, "_item_pool_counts", None),
         )
 
     if hasattr(ctx.ui, "update_gem_shop_view"):
@@ -1223,8 +1230,9 @@ class AoMCommandProcessor(ClientCommandProcessor):
         in_progress    = []
         untouched_list = []
 
+        excluded = ctx.game_ctx.excluded_scenarios
         for scenario in aomScenarioData:
-            if scenario.campaign.id in disabled_ids:
+            if scenario.campaign.id in disabled_ids or scenario.global_number in excluded:
                 continue
             stats    = scenario_stats[scenario]
             name     = scenario.display_name
@@ -2172,10 +2180,29 @@ class AoMContext(CommonContext):
             self._handle_received_items(args)
         if cmd == "LocationInfo":
             self._on_location_info(args)
+        if cmd == "RoomUpdate" and "checked_locations" in args:
+            self._on_server_checked(args["checked_locations"])
         if cmd in ("Retrieved", "SetReply"):
             key = f"_read_hints_{self.team}_{self.slot}"
             if key in args.get("keys", {}) or args.get("key") == key:
                 _update_atlantis_ui(self)
+
+    def _on_server_checked(self, locations: list) -> None:
+        """Locations the server marked checked after connect, including ones
+        emptied by another player's release or collect: cross them off in the
+        tabs and drop their in-game check toast from the next mission load."""
+        new = set(locations) - self.game_ctx.server_known_checks
+        if not new:
+            return
+        self.game_ctx.server_known_checks |= new
+        if new <= self.game_ctx.sent_checks:
+            return
+        from .GameClient import write_aom_state
+        try:
+            write_aom_state(self.game_ctx)
+        except Exception as ex:
+            logger.warning(f"Failed to rewrite aom_state.xs after RoomUpdate: {ex}")
+        _update_atlantis_ui(self)
 
     def _on_location_info(self, args: dict) -> None:
         """Scout results (ours on connect, or the hint scouts): remember what
@@ -2276,17 +2303,17 @@ class AoMContext(CommonContext):
         # that belong to this slot's generated pool and aren't already tracked
         # are recovered, so stale lines from a different seed can never replay.
         try:
-            # Restrict to missing_locations: ids the server already knows are
-            # checked need no resend, and adding them to sent_checks would
-            # contaminate the persisted local cache with server-known ids.
-            missing_locs = set(args.get("missing_locations", []))
-            drained = self._drain_ai_log_checks(missing_locs)
+            # The whole pool, not just missing_locations: a Victory another
+            # player's collect already checked still has to land in
+            # sent_checks when you really beat it, or beat-X never counts it.
+            pool_locs = set(args.get("missing_locations", [])) | server_checks
+            drained = self._drain_ai_log_checks(pool_locs)
             if drained:
                 from .GameClient import save_sent_checks
                 self.game_ctx.sent_checks |= drained
                 save_sent_checks(self.game_ctx)
                 logger.info(
-                    f"Recovered {len(drained)} unsent check{'' if len(drained) == 1 else 's'} "
+                    f"Recovered {len(drained)} check{'' if len(drained) == 1 else 's'} "
                     f"from the AI output log: {sorted(drained)}"
                 )
         except Exception as ex:
@@ -2303,6 +2330,21 @@ class AoMContext(CommonContext):
             )
             asyncio.create_task(
                 self.send_msgs([{"cmd": "LocationChecks", "locations": list(unconfirmed)}])
+            )
+
+        # Victory Bonus checks ride on their Victory: send any the server still
+        # lacks for a Victory you won.  A Victory emptied by another player's
+        # collect is server-known but not won, so it owes nothing.
+        from ..locations.Locations import VICTORY_LOCATIONS, VICTORY_BONUS_IDS
+        _missing = set(args.get("missing_locations", []))
+        _won = self.game_ctx.sent_checks
+        _owed_bonus = [
+            lid for scen, vic in VICTORY_LOCATIONS.items() if vic.id in _won
+            for lid in VICTORY_BONUS_IDS.get(scen, ()) if lid in _missing
+        ]
+        if _owed_bonus:
+            asyncio.create_task(
+                self.send_msgs([{"cmd": "LocationChecks", "locations": _owed_bonus}])
             )
 
         # Store server's confirmed checks in a separate set used only for
@@ -2353,6 +2395,8 @@ class AoMContext(CommonContext):
         self.game_ctx.optional_objectives_enabled = bool(slot_data.get("optional_objectives", False))
         self.game_ctx.wins_to_open_shop     = int(slot_data.get("wins_to_open_shop", 4))
         self._excluded_civs: frozenset[str] = frozenset(slot_data.get("excluded_civs", []))
+        self._item_pool_counts: dict[int, int] = {
+            int(k): int(v) for k, v in slot_data.get("item_pool_counts", {}).items()}
         self._disabled_campaign_ids: set[int] = set(slot_data.get("disabled_campaigns", []))
         # New slot context — drop the GUI's build-once tab skeletons so the
         # Scenarios/Relics/Civs/Gem Shop tabs rebuild from THIS slot's data
@@ -2484,8 +2528,8 @@ class AoMContext(CommonContext):
 
     def _drain_ai_log_checks(self, valid_pool: set) -> set:
         """Parse the current AI output log for AP_CHECK ids that belong to
-        `valid_pool` (this slot's still-missing locations) and aren't already
-        tracked locally.  Read-only; the caller decides what to do with the
+        `valid_pool` (this slot's locations) and aren't already tracked
+        locally.  Read-only; the caller decides what to do with the
         result.  Uses the same UTF-16-LE decode as read_new_checks.
 
         The log lives outside the per-session cache and is only truncated on
@@ -2527,7 +2571,6 @@ class AoMContext(CommonContext):
             loc_id for loc_id in found
             if loc_id in valid_pool
             and loc_id not in self.game_ctx.sent_checks
-            and loc_id not in self.game_ctx.server_known_checks
         }
 
     def _report_goal_if_earned(self) -> bool:
@@ -2756,7 +2799,7 @@ class AoMContext(CommonContext):
         asyncio.ensure_future(_do_scout(hint_ids, mission_nums))
 
     async def on_location_received(self, location_id: int) -> None:
-        from ..locations.Locations import aomLocationData, aomLocationType
+        from ..locations.Locations import aomLocationData, aomLocationType, VICTORY_BONUS_IDS
 
         # Look up this location to determine its type
         loc_data = next((l for l in aomLocationData if l.id == location_id), None)
@@ -2772,6 +2815,9 @@ class AoMContext(CommonContext):
             #   - always_open / atlantis_key final section tracking
             completion_id = location_id + 1
             locations_to_send.append(completion_id)
+            pool = set(self.missing_locations) | set(self.checked_locations)
+            locations_to_send.extend(lid for lid in VICTORY_BONUS_IDS.get(loc_data.scenario, ())
+                                     if lid in pool)
 
             # Print progress and update UI after a scenario victory
             if loc_data.scenario.global_number <= 30:
@@ -2790,7 +2836,7 @@ class AoMContext(CommonContext):
         avoiding rapid-fire individual LocationChecks messages that have caused
         server disconnects.
         """
-        from ..locations.Locations import aomLocationData, aomLocationType
+        from ..locations.Locations import aomLocationData, aomLocationType, VICTORY_BONUS_IDS
 
         locations_to_send: list[int] = []
         for loc_id in location_ids:
@@ -2798,6 +2844,7 @@ class AoMContext(CommonContext):
             loc_data = next((l for l in aomLocationData if l.id == loc_id), None)
             if loc_data is not None and loc_data.type == aomLocationType.VICTORY:
                 locations_to_send.append(loc_id + 1)
+                locations_to_send.extend(VICTORY_BONUS_IDS.get(loc_data.scenario, ()))
                 if loc_data.scenario.global_number <= 30:
                     progress = _format_progress(self)
                     if progress:

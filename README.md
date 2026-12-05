@@ -136,6 +136,7 @@ Key options to consider:
 - `starting_scenarios` — which civilization to begin with (greek is recommended for the first time)
 - `final_scenarios` — what unlocks the last two missions (beat_x_scenarios is recommended)
 - `x_scenarios` — how many missions to beat before the final section opens.
+- `max_scenarios` — the most missions in your seed (32 is always added). Turn on many campaigns and keep this low for a short seed with variety.
 - `hero_abilities` — include hero special ability items in the pool (recommended: true). The randomizer is much harder with this turned off.
 
 ---
