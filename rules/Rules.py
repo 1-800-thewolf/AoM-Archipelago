@@ -84,7 +84,6 @@ from ..items.Items import (
     StartingResourcesLarge,
     StartingEconomyTech,
     StartingMilitaryTech,
-    StartingDockTech,
     TitanAgeUnlock,
     UnitUnlockProgression,
     UnitUnlockUseful,
@@ -595,6 +594,10 @@ def _excluded_myth_items(floor_minor_god_techs) -> frozenset:
 _WONDER_ITEM_NAME    = aomItemData.PROGRESSIVE_WONDER.item_name
 _DREAMS_ITEM_NAME    = aomItemData.AJAX_AMANRA_DREAMS.item_name
 _CHIRON_DIDNT_DIE_NAME = aomItemData.CHIRON_DIDNT_DIE.item_name
+_DOCK_TECH_NAME      = aomItemData.STARTING_DOCK_TECH.item_name
+# Scenarios where Starting Dock Tech helps (the player has or can build a dock).
+DOCK_SCENARIOS = frozenset({1, 2, 3, 4, 6, 8, 12, 13, 14, 15, 16, 17, 19, 20, 21, 26, 31,
+                            601, 602, 603, 604, 502, 505, 511})
 _WONDER_ANYWHERE_ANYAGE_TIER = 5   # ProgressiveWonder copies for anywhere + any age
 _FOTT32_WONDER_TIER_PTS = ((2, 2.0), (5, 1.0), (6, 3.0))   # (copies held, pts) — scenario 32 only
 
@@ -742,8 +745,6 @@ for _it in aomItemData:
         _GENERIC_PTS[_nm] = _starting_army_points(getattr(_t, "unit_name", "") or "")
     elif isinstance(_t, (StartingEconomyTech, StartingMilitaryTech)):
         _GENERIC_PTS[_nm] = 3.0                        # starting eco / military tech
-    elif isinstance(_t, StartingDockTech):
-        _GENERIC_PTS[_nm] = 1.0                        # starting dock tech
 
 # Ajax & Amanra "Dreams" is a StartingArmyUseful by type, but scores specially:
 # +2 to scenario 32 only (handled in count_points), never as a generic item.
@@ -855,6 +856,9 @@ def count_points(state: CollectionState, player: int, ctx: "_ScoreCtx") -> float
         useful_unlocks = max(0, min(n_age_unlocks, cap_tier) - ctx.start_tier)
         if useful_unlocks:
             total += useful_unlocks * 1.0
+
+    if ctx.n in DOCK_SCENARIOS and state.has(_DOCK_TECH_NAME, player):
+        total += 1.0
 
     # Hero items — only when the hero appears in this scenario.
     heroes = _heroes_present(state, player, ctx)

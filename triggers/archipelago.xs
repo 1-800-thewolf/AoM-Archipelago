@@ -3605,7 +3605,13 @@ runImmediately
     // increasing Revealer LOS to 1000 for Player 12.
     trCreateRevealer(12, "APTrapRevealer", vector(0, 0, 0), 500.0, false);
     trPlayerTechTreeEnabledGodPowers(12, true);  // ensure P12 can invoke all powers
-    
+
+    // FotT 10 hides its allies 4-6 from P1 in On_Startup (trPlayerModifyLOS).
+    // The P12 diplomacy loop above makes the engine re-share allied LOS on a
+    // later update, so a re-hide here is overwritten and P1 sees the ferryman
+    // and shade spawns (Styx line, P1 shades all over the map).
+    if (gAPScenarioId == 10) { xsEnableRule("APFott10ReHideAllies"); }
+
     APTrapQueueInit();
     // Enable trap timer if traps are queued
     if (gAPTrapQueueSize > 0)
@@ -3624,6 +3630,20 @@ runImmediately
     if (gAPScenarioId == 512) { xsEnableRule("APNA12ExtraGodPowers"); }
     trMusicPlayCurrent();
     xsDisableSelf();
+}
+
+// Runs from the update after the P12 diplomacy loop, ahead of the engine's
+// deferred allied-LOS refresh reaching the shade/ferryman LOS triggers.
+int gAPFott10ReHidePasses = 0;
+rule APFott10ReHideAllies
+highFrequency
+inactive
+{
+    trPlayerModifyLOS(1, false, 4);
+    trPlayerModifyLOS(1, false, 5);
+    trPlayerModifyLOS(1, false, 6);
+    gAPFott10ReHidePasses++;
+    if (gAPFott10ReHidePasses >= 40) { xsDisableSelf(); }
 }
 
 // APApplyDLCCivSwap â€" second stage of the DLC major-god civ swap kicked off by

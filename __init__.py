@@ -2079,6 +2079,44 @@ class aomWorld(World):
         useful_groups: dict[type, list[str]] = {}
         filler_groups: dict[type, list[str]] = {}
 
+        from .locations.Scenarios import aomScenarioData as _ScenData
+        _playable = {s.global_number for s in _ScenData
+                     if s.campaign not in self.disabled_campaigns
+                     and s.global_number not in self.excluded_scenarios}
+        _hero_scenarios = {h: set(scs) & _playable for h, scs in Rules._HERO_ROSTER.items()}
+        # NA 5: Kastor is there only via Kastor Joins.
+        _hero_scenarios["Kastor"].discard(505)
+        # A Joins item is kept only if some playable scenario lacks its hero.
+        _joins_hero = {
+            Items.aomItemData.KASTOR_JOINS:    "Kastor",
+            Items.aomItemData.ODYSSEUS_JOINS:  "Odysseus",
+            Items.aomItemData.REGINLEIF_JOINS: "Reginleif",
+        }
+        _hero_unlock_kept = {j: bool(_playable - _hero_scenarios[h]) for j, h in _joins_hero.items()}
+        # FotT 32 (the goal) is always playable, so both always have an effect.
+        _hero_unlock_kept[Items.aomItemData.AJAX_AMANRA_DREAMS] = True
+        _hero_unlock_kept[Items.aomItemData.CHIRON_DIDNT_DIE] = True
+        _reachable_heroes = {h for h, scs in _hero_scenarios.items() if scs}
+        for j, h in _joins_hero.items():
+            if _hero_unlock_kept[j]:
+                _reachable_heroes.add(h)
+        # Dreams / Chiron didn't die are useful items that the useful-pool trim
+        # could drop; when a hero is only present through one of them, it is
+        # front-loaded below so that hero's upgrades are never orphaned.
+        _required_hero_unlocks: list[str] = []
+        for _unlock, _heroes in ((Items.aomItemData.AJAX_AMANRA_DREAMS, {"Ajax", "Amanra"}),
+                                 (Items.aomItemData.CHIRON_DIDNT_DIE, {"Chiron"})):
+            if _hero_unlock_kept[_unlock]:
+                if not _heroes <= _reachable_heroes:
+                    _required_hero_unlocks.append(_unlock.item_name)
+                _reachable_heroes |= _heroes
+
+        def _hero_of_item(it):
+            if it == Items.aomItemData.CHIRON_SWIMMING_LESSONS:
+                return "Chiron"
+            entry = Rules._HERO_SCORE.get(it.item_name)
+            return entry[0] if entry else None
+
         for item in Items.aomItemData:
             item_type = item.type_data
             classification = Items.item_type_to_classification[item_type]
@@ -2138,123 +2176,14 @@ class aomWorld(World):
             if isinstance(item.type, hero_ability_types) and not hero_abilities_on:
                 continue
 
-            # Kastor items — removed when New Atlantis campaign is disabled,
-            # except KASTOR_JOINS, which is always in pool unless the ONLY
-            # enabled campaign is New Atlantis (Kastor is already there).
-            _is_kastor_joins = (item == Items.aomItemData.KASTOR_JOINS)
-            _is_kastor_item = _is_kastor_joins or (
-                getattr(item.type, "hero", "") == "Kastor"
-                or item.item_name.startswith("Kastor ")
-                or item.item_name == "Kastor is a Manor"
-            )
-            if _is_kastor_item:
-                from .locations.Campaigns import aomCampaignData as _C
-                _na_disabled = _C.NEW_ATLANTIS in self.disabled_campaigns
-                _enabled_campaigns = {c for c in _C if c not in self.disabled_campaigns
-                                       and c != _C.FOTT_FINAL}
-                _only_na = (_enabled_campaigns == {_C.NEW_ATLANTIS})
-                if _is_kastor_joins:
-                    if _only_na:
-                        continue
-                else:
-                    if _na_disabled:
-                        continue
-
-            # Odysseus items — removed when FotT Greek campaign is disabled,
-            # except ODYSSEUS_JOINS which follows the same logic as KASTOR_JOINS.
-            _is_odysseus_joins = (item == Items.aomItemData.ODYSSEUS_JOINS)
-            _is_odysseus_item = _is_odysseus_joins or (
-                getattr(item.type, "hero", "") in ("Odysseus", "OdysseusSPC")
-                or item.item_name.startswith("Odysseus ")
-            )
-            if _is_odysseus_item:
-                from .locations.Campaigns import aomCampaignData as _C
-                _greek_disabled = _C.FOTT_GREEK in self.disabled_campaigns
-                if _greek_disabled:
+            # Hero items — kept only when their hero appears in at least one
+            # playable scenario (see _reachable_heroes above the loop).
+            if item in _hero_unlock_kept:
+                if not _hero_unlock_kept[item]:
                     continue
-
-            # Reginleif items — removed when FotT Norse campaign is disabled.
-            _is_reginleif_joins = (item == Items.aomItemData.REGINLEIF_JOINS)
-            _is_reginleif_item = _is_reginleif_joins or (
-                getattr(item.type, "hero", "") == "Reginleif"
-                or item.item_name.startswith("Reginleif ")
-            )
-            if _is_reginleif_item:
-                from .locations.Campaigns import aomCampaignData as _C
-                _norse_disabled = _C.FOTT_NORSE in self.disabled_campaigns
-                if _norse_disabled:
-                    continue
-
-            # Amanra items — removed when BOTH FotT Egyptian and FotT Norse
-            # campaigns are disabled (Amanra is the Egyptian campaign hero and
-            # also features in Norse scenarios; without either campaign she
-            # never appears in active gameplay, so her ability items are dead
-            # weight in the pool).
-            _is_amanra_item = (
-                getattr(item.type, "hero", "") == "Amanra"
-                or item.item_name.startswith("Amanra ")
-            )
-            if _is_amanra_item:
-                from .locations.Campaigns import aomCampaignData as _C
-                _egypt_disabled = _C.FOTT_EGYPTIAN in self.disabled_campaigns
-                _norse_disabled = _C.FOTT_NORSE in self.disabled_campaigns
-                if _egypt_disabled and _norse_disabled:
-                    continue
-
-            # Arkantos/Chiron items — removed when ALL FotT campaigns (Greek,
-            # Egyptian, Norse) are disabled (i.e. only new campaigns enabled).
-            # "Chiron didn't die" — Norse-specific carve-out (must come before
-            # the generic Chiron exclusion below).  This item spawns ChironSPC
-            # only in FotT 29/30/31/32, so it's dead weight if Norse is off,
-            # but has value as long as Norse is on (independent of Greek /
-            # Egyptian state).
-            if item == Items.aomItemData.CHIRON_DIDNT_DIE:
-                from .locations.Campaigns import aomCampaignData as _C
-                if _C.FOTT_NORSE in self.disabled_campaigns:
-                    continue
-                # Skip the generic Chiron block below — its all-FotT-disabled
-                # rule would also be true if Norse is on, but the override
-                # logic should NOT fall through, since this item is already
-                # being kept by the check above.
-                pass  # fall through to classification bucket
-
-            _is_arkantos_item = (
-                getattr(item.type, "hero", "") == "Arkantos"
-                or item.item_name.startswith("Arkantos ")
-                or isinstance(item.type, Items.ArkantosHousing)
-            )
-            _is_chiron_item = (
-                getattr(item.type, "hero", "") == "Chiron"
-                or item.item_name.startswith("Chiron ")
-            )
-            if (_is_arkantos_item or _is_chiron_item) \
-                    and item != Items.aomItemData.CHIRON_DIDNT_DIE:
-                from .locations.Campaigns import aomCampaignData as _C
-                _all_fott_disabled = (
-                    _C.FOTT_GREEK in self.disabled_campaigns
-                    and _C.FOTT_EGYPTIAN in self.disabled_campaigns
-                    and _C.FOTT_NORSE in self.disabled_campaigns
-                )
-                if _all_fott_disabled:
-                    continue
-
-            # "Chiron didn't die" only has gameplay effect in FotT 29/30/31/32.
-            # Scenarios 29 and 30 are Norse; 31 and 32 are the Final section.
-            # Drop the item when FotT Norse is disabled — the Final section
-            # alone (without prior Chiron storyline) doesn't justify keeping it.
-            if item == Items.aomItemData.CHIRON_DIDNT_DIE:
-                from .locations.Campaigns import aomCampaignData as _C
-                if _C.FOTT_NORSE in self.disabled_campaigns:
-                    continue
-
-            if item == Items.aomItemData.AJAX_AMANRA_DREAMS:
-                from .locations.Campaigns import aomCampaignData as _C
-                _all_fott_disabled = (
-                    _C.FOTT_GREEK in self.disabled_campaigns
-                    and _C.FOTT_EGYPTIAN in self.disabled_campaigns
-                    and _C.FOTT_NORSE in self.disabled_campaigns
-                )
-                if _all_fott_disabled:
+            else:
+                _item_hero = _hero_of_item(item)
+                if _item_hero and _item_hero not in _reachable_heroes:
                     continue
 
             # Atlantean items — needed when random_major_gods is on OR the New
@@ -2491,10 +2420,10 @@ class aomWorld(World):
             Items.aomItemData.STARTING_MILITARY_TECH,
         ]:
             useful_groups.setdefault(type(tech_item.type), []).append(tech_item.item_name)
-        for tech_item in [
-            Items.aomItemData.STARTING_DOCK_TECH,
-            Items.aomItemData.STARTING_BUILDINGS_TECH,
-        ]:
+        _filler_techs = [Items.aomItemData.STARTING_BUILDINGS_TECH]
+        if _playable & Rules.DOCK_SCENARIOS:
+            _filler_techs.append(Items.aomItemData.STARTING_DOCK_TECH)
+        for tech_item in _filler_techs:
             filler_groups.setdefault(type(tech_item.type), []).append(tech_item.item_name)
 
         # Scenario unlock items.
@@ -2685,6 +2614,10 @@ class aomWorld(World):
         all_useful = _deduped_useful
 
         self.random.shuffle(all_useful)
+        for _name in _required_hero_unlocks:
+            if _name in all_useful:
+                all_useful.remove(_name)
+                all_useful.insert(0, _name)
         all_useful = civ_extras + all_useful
         self.random.shuffle(all_filler)
         self.random.shuffle(all_nonreinf_filler_inf)
