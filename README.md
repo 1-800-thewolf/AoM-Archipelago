@@ -107,10 +107,14 @@ The general process for this step is this:
 **5. Play**
 
 Launch scenarios through the in-game mod, not the vanilla campaign menu. The Archipelago client must be running and connected while you play.
-<img width="1143" height="761" alt="image" src="https://github.com/user-attachments/assets/b29fa941-f570-4369-8a3a-338d7be8b3dd" />
-<img width="861" height="511" alt="image" src="https://github.com/user-attachments/assets/78d9cf4f-056a-4e41-9fb3-dc51f4b57422" />
-<img width="509" height="441" alt="image" src="https://github.com/user-attachments/assets/dab9476d-5dda-48ff-bb48-8cb68c06a178" />
 
+<img width="572" height="380" alt="image" src="https://github.com/user-attachments/assets/b29fa941-f570-4369-8a3a-338d7be8b3dd" />
+<img width="430" height="260" alt="image" src="https://github.com/user-attachments/assets/78d9cf4f-056a-4e41-9fb3-dc51f4b57422" />
+<img width="254" height="220" alt="image" src="https://github.com/user-attachments/assets/dab9476d-5dda-48ff-bb48-8cb68c06a178" />
+
+---
+
+**Troubleshooting if the campaign doesn't appear**
 
 **6. Move the mod to your local folder**
 
@@ -118,14 +122,15 @@ Only if the campaign doesn't appear under "Custom Campaigns" in step 5, move the
 
 Copy it away from here:
 C:\Users\[YourName]\Games\Age of Mythology Retold\[SteamID]\mods\subscribed
-<img width="970" height="276" alt="image" src="https://github.com/user-attachments/assets/4faf0b81-ada1-4bfb-b34a-705a6c1c21c2" />
+<img width="485" height="138" alt="image" src="https://github.com/user-attachments/assets/4faf0b81-ada1-4bfb-b34a-705a6c1c21c2" />
 
 
 Paste it here:
 C:\Users\[YourName]\Games\Age of Mythology Retold\[SteamID]\mods\local
- <img width="970" height="276" alt="image" src="https://github.com/user-attachments/assets/a95b0069-ec1b-415c-af4d-dd91e95ed5a0" />
+ <img width="485" height="138" alt="image" src="https://github.com/user-attachments/assets/a95b0069-ec1b-415c-af4d-dd91e95ed5a0" />
 
-Return to step 5
+**Return to step 5**
+
 ---
 
 ## Generating a Game
@@ -162,8 +167,16 @@ Link to the [Archipelago Discord](https://discord.gg/archipelago) if you're not 
 
 Developed by **1.800.thewolf**
 
-Thanks to the Archipelago and Age of Mythology Modding community for tooling, documentation, and support.
-Thanks also to the Archipelago community for helping with beta testing and bug-reporting.
+Thanks also to the Age of Mythology: Retold Archipelago community for helping with beta testing, bug-reporting, and suggestions.
+
+### Special Thanks 
+These heroes  have contributed above and beyond the rest. Not only did many of them put in dozens of hours, but the enthusiasm they gave me kept the project moving forward. This project wouldn't be where it is without them:
+
+- **@Martienju** for documenting every single relic in FotT, GG, and NA, wiring up every one with its own trigger, and manually testing many of them. Also thanks for wiring up every optional objective trigger in those same campaigns.
+- **@ShrimplyLyasha** for testing so many relics by hand . Also thanks for putting in so much work on the Immportal Pillars campaign, even though that works isn't being used as of writing this.
+- **@Eskiss** for sharing AoM and XS expertese with me in a kind, responsive, supportive way. FotT 16 should be renamed to "Eskiss". I felt like an expert had my back every step of the way.
+- **@ishmahl** for documenting every single optional objective in FotT, GG, NA, Pillars Of The Gods, Yasuko's Tale, and Obsidian Mirror, and mapping every relic in Pillars Of The Gods, Yasuko's Tale, and Obsidian Mirror.
+
 
 
 ### AI Discolosure
@@ -174,4 +187,5 @@ Thanks also to the Archipelago community for helping with beta testing and bug-r
 > - Bug hunts and fixes
 > - DLC pantheons
 >
-> Not copy-paste. Every feature designed by me first, implemented iteratively, then played and re-tested until it worked right. Some bugs took days and multiple rewrites to actually fix, and several were reported by the credited community above. AI wrote some code, I own the design, review, and final call on what ships. Bugs still mine to fix.
+> While I and the above team did all the editor work manually, ai helped with out of game xs and Python code writing
+> On [this scale](https://www.visidata.org/blog/2026/ai/#:~:text=Here's%20a%20brief%20description%20of%20the%20levels), this project is around a 4
