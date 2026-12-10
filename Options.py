@@ -361,7 +361,7 @@ class DisableDemeterFreyr(Toggle):
 Only applies when Random Major Gods is enabled."""
     internal_name = "disable_demeter_freyr"
     display_name  = "Disable Demeter and Freyr"
-    default = 0
+    default = 1
 
 
 # class MoreFrequentDLCGods(Toggle):

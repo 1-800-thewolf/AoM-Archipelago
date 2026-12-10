@@ -3079,6 +3079,20 @@ void APComputeTitanUnlock()
     }
 }
 
+// GG1's can_build_oxcarts trigger adds OxCart to the Town Center train list.
+// OxCart has no train points there (left click does nothing, right click spits
+// out a pile), so take it back off and leave Ox Carts to Brokk and villagers.
+// Repeats for a few passes because that trigger fires 200 ms in.
+int gAPGG1OxCartPasses = 0;
+rule APRemoveGG1TownCenterOxCart
+minInterval 1
+inactive
+{
+    trProtounitRemoveTrain("TownCenter", 1, "OxCart");
+    gAPGG1OxCartPasses++;
+    if (gAPGG1OxCartPasses >= 10) { xsDisableSelf(); }
+}
+
 // APActivateScenarioStage2 â€" everything in APActivateScenario after
 // APSetPlayerCiv.  Lives in its own rule so the DLC two-stage civ swap can
 // defer it until after the Nature -> DLC trPlayerSetCiv settles.
@@ -3102,6 +3116,7 @@ runImmediately
     xsEnableRule("APRandGP4");
     APForbidItemGatedUnits();
     APForbidWrongCivTempleUnits();
+    if (gAPScenarioId == 601) { xsEnableRule("APRemoveGG1TownCenterOxCart"); }
 
     // Apply progressive tech upgrades now â€" must come after APSetPlayerCiv()
     // because changing civilization wipes any previously researched technologies.
