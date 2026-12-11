@@ -47,7 +47,7 @@
 
 from dataclasses import dataclass
 
-from Options import Choice, DefaultOnToggle, PerGameCommonOptions, Range, StartInventoryPool, Toggle, Visibility
+from Options import Choice, DeathLink, DefaultOnToggle, PerGameCommonOptions, Range, StartInventoryPool, Toggle, Visibility
 
 
 # ################
@@ -126,11 +126,10 @@ Never more than the scenarios in your seed (see Max Scenarios below), not counti
 
 
 class MaxScenarios(Range):
-    """The most scenarios your seed can hold, not counting 32. A Place in My Dreams (always in).
+    """The most scenarios your seed can hold, not counting 32. A Place in My Dreams (always on).
 
-If your enabled campaigns have more scenarios than this, a random selection of them is kept. The rest are removed: unplayable, grayed out, and with no items.
+If your enabled campaigns have more scenarios than this, a random selection of them is kept.
 The selection changes every seed, so you can turn on many campaigns and still play a short seed with variety.
-At least one scenario you can play from the start is always kept. 31. Welcome Back can be removed; 32 never is.
 
 Set to 47 to keep every scenario in your enabled campaigns."""
     internal_name = "max_scenarios"
@@ -148,12 +147,12 @@ class GemShop(Toggle):
     """
     Enable the Gem Shop.
 
-    When enabled: beating scenarios earns Gems (currency). Spend them in the shop to receive items and hints.
-    Gem Shop is accessible from the AoM AP Launcher window.
-    Shop A is open from the start. Shops B, C and D open every 4 wins (sooner on smaller seeds), or early once the open shops are down to their last item.
-    Shops have fewer buttons on seeds with fewer scenarios than the 3 Fall of the Trident campaigns, but every open shop still sells 15 items. Seeds with 21 or fewer scenarios have one shop button per Gem, fewer shops, and no Shop E.
+    When enabled: beating scenarios earns Gems. Spend them in the shop to receive items or hints.
+    Access the Gem Shop the AoM AP Launcher window.
+    Shop A is open from the start. More shops open after beating scenarios or spending gems.
+    When max_scenarios is low, there are fewer shops, they have fewer buttons, and open sooner.
 
-    When disabled: victories award random multiworld items instead of Gems and you can't enter the shop.
+    When disabled: victories award items instead of Gems.
     """
     internal_name = "gem_shop"
     display_name = "Gem Shop"
@@ -166,7 +165,7 @@ class MaxProgressionItemsInEachShop(Range):
 
     Set to 0 to forbid progression items in shops entirely (recommended). Set to 15 to allow every slot in those 3 shops to hold any item.
 
-    Careful setting this too high as you can't grind gems. If you spend your gems unwisely, you could softlock the seed. (If that happens you can use JUNK FOOD NIGHT to cheat)
+    Careful setting this too high as you can't grind gems. If you spend your gems unwisely, you could softlock the seed.
     """
     internal_name = "max_progression_items_in_each_shop"
     display_name  = "Max Progression Items In Each Shop"
@@ -252,7 +251,7 @@ Reginleif:
   - Reginleif Frost Strike     (javelins progressively freeze the target)
   - Reginleif +1 Projectile    (fire an additional javelin)
 
-Kastor (only in pool when New Atlantis campaign is enabled):
+Kastor:
   - Kastor Undermines with Attacks  (melee attacks deal large damage over time to buildings)
   - Kastor Can Summon Soldiers      (Kastor can train Hoplites, Spearmen, Berserks, Murmillos, Yari Spearmen, Tlamanih Spearmen, Dao Swordsmen, Prodromos, War Elephants, Jarls, Destroyers, Samurai, Shorn Ones, and Tiger Cavalry)
   - Kastor is a Manor               (Kastor provides +20 population capacity)
@@ -361,7 +360,7 @@ class DisableDemeterFreyr(Toggle):
 Only applies when Random Major Gods is enabled."""
     internal_name = "disable_demeter_freyr"
     display_name  = "Disable Demeter and Freyr"
-    default = 1
+    default = 0
 
 
 # class MoreFrequentDLCGods(Toggle):
@@ -426,7 +425,7 @@ class MaxKeysOnKeyrings(Range):
     """Maximum number of Scenario Keys carried by a Key Ring item.
 
 When more than 0, every scenario is locked behind a Scenario Key and one or more Scenario Keys are found on Key Ring items.
-When you or any other player in the multiworld finds a Key Ring, every Scenario Key on that ring is delivered to you.
+When a player finds a Key Ring, every Scenario Key on that ring is delivered to you.
 
 You begin with one starter Key Ring which includes at least one scenario you can attempt immediately. The remaining rings are shuffled into the item pool.
 
@@ -443,7 +442,7 @@ To Turn this Off:
 class Relicsanity(Toggle):
     """Include Relicsanity locations in the pool.
 
-When enabled, every relic in the campaigns becomes its own check — garrisoning a relic in a Temple sends a check to the multiworld.
+When enabled, every relic in the campaigns becomes its own check — garrison the relic to get the check.
 Roughly doubles locations and items in your world.
 """
     internal_name = "relicsanity"
@@ -452,9 +451,10 @@ Roughly doubles locations and items in your world.
 
 
 class IndividualLocationLogic(DefaultOnToggle):
-    """Give individual checks inside a scenario their own, looser logic.
+    """Give individual checks inside a scenario their own logic.
 
-When enabled, easy checks (early objectives, nearby relics) can be in logic before you meet the requirements to win the scenario.
+When enabled, easy checks like early objectives and nearby relics can be in logic before you meet the requirements to win the scenario.
+You may be logically expected to dip into multiple scenarios to get checks without beating them.
 When disabled, every check in a scenario is in logic only once the whole scenario is.
 """
     internal_name = "individual_location_logic"
@@ -462,7 +462,7 @@ When disabled, every check in a scenario is in logic only once the whole scenari
 
 
 class OptionalObjectivesAreLocations(Toggle):
-    """Turn each scenario's optional (secondary) objectives into Archipelago locations.
+    """Turn each scenario's optional objectives into Archipelago locations.
     """
     internal_name = "optional_objectives_are_locations"
     display_name  = "Optional Objectives Are Locations"
@@ -474,7 +474,7 @@ class OptionalObjectivesAreLocations(Toggle):
 class ExcludeScenario30(Toggle):
     """Exclude scenario 30, "All Is Not Lost", from the world.
 
-When enabled, scenario 30 is removed: it's unplayable, grayed out and has no items.
+When enabled, scenario 30 is removed and unplayable.
 """
     internal_name = "exclude_scenario_30"
     display_name  = "Exclude 30. All Is Not Lost"
@@ -484,8 +484,9 @@ When enabled, scenario 30 is removed: it's unplayable, grayed out and has no ite
 class GemsAsFiller(Toggle):
     """Allow Gems to be used as filler items.
 
-Normally Gems are awarded only by Victory locations. When enabled, the world may also pad filler slots with Gems.
-Has no effect when the Gem Shop is disabled."""
+Normally Gems are awarded only by Victory locations. When enabled, about 10% of filler items (at least 1) become
+extra Gems, and the Gem Shop grows to match. Extra Gems never appear in Shop E, and appear in Shops A-D only on
+seeds large enough to have Shop E. Has no effect when the Gem Shop is disabled."""
     internal_name = "gems_as_filler"
     display_name  = "Gems As Filler"
     default = 0
@@ -511,6 +512,46 @@ on a scale from 0 (none) to 10 (every myth-unit starting-army item).
     range_start   = 0
     range_end     = 10
     default       = 4
+
+
+class RestartSendsDeathLink(DefaultOnToggle):
+    """Restarting a mission counts as a death and sends a Death Link.
+
+Only matters when Death Link is on. Quitting or restarting a mission also sends Death Link.
+"""
+    internal_name = "restart_sends_death_link"
+    display_name  = "Restart Sends Death Link"
+
+
+class LoseTownCenterSendsDeathLink(DefaultOnToggle):
+    """Losing a Town Center counts as a death and sends a Death Link.
+
+Only matters when Death Link is on. Being defeated still sends Death Link.
+"""
+    internal_name = "lose_town_center_sends_death_link"
+    display_name  = "Lose Town Center Sends Death Link"
+
+
+class LoseXUnits(Range):
+    """Losing this many units in a mission counts as a death and sends Death Link,
+    then the count starts over. 0 turns this off.
+
+Only matters when Death Link is on.
+"""
+    internal_name = "lose_x_units"
+    display_name  = "Lose X Units"
+    range_start   = 0
+    range_end     = 300
+    default       = 0
+
+
+class TrapLink(Toggle):
+    """When you get a trap, every other Trap Link game gets one too, and their traps reach you.
+
+A trap from another game becomes the corresponding AoM god power, cast on you immediately.
+"""
+    internal_name = "trap_link"
+    display_name  = "Trap Link"
 
 
 @dataclass
@@ -554,3 +595,8 @@ class AomOptions(PerGameCommonOptions):
     hero_abilities:                     HeroAbilities
     local_filler_frequency:             LocalFillerFrequency
     trap_percentage:                    TrapPercentage
+    death_link:                         DeathLink
+    restart_sends_death_link:           RestartSendsDeathLink
+    lose_town_center_sends_death_link:  LoseTownCenterSendsDeathLink
+    lose_x_units:                       LoseXUnits
+    trap_link:                          TrapLink

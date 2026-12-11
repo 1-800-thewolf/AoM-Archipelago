@@ -525,6 +525,29 @@ MAILBOX_DIGITS       = 4      # must match cAPMailDigits in archipelago.xs
 MAILBOX_FLAG_MS      = 400
 MAILBOX_BACKFILL     = 16     # counts created below the current one while the floor is unknown
 MAILBOX_GAME_CHECK_S = 30.0   # how often game_loop checks whether AoM is still running
+
+# Death Link.  Received: one silent dl<tag>_<n>.wav per Death Link in the same
+# sound folder; the mission probes past the APDeathLinkAtLoad it loaded and
+# fires a random APDLPool trap.  Sent: the game writes
+# trigger\ap_out_<tag>_DL_<START|DEFEAT|TC|UNITS>_<scenario>_<ms>_<rand>.trg and
+# take_death_link_sends applies the cooldowns and the restart option.  Each
+# Death Link actually sent adds ds<tag>_<n>.wav, which the mission probes past
+# APDeathLinkSentAtLoad to play the send sound.
+DEATH_LINK_SOUND_MS        = 800
+DEATH_LINK_BACKFILL        = 8
+DEATH_LINK_TC_GRACE_S      = 60.0    # Town Centers lost this soon after a received Death Link don't send one
+DEATH_LINK_SEND_COOLDOWN_S = 120.0
+_DEATH_LINK_RE = re.compile(r"^dl(\d+)_(\d+)\.wav$", re.IGNORECASE)
+_LIVE_DL_RE    = re.compile(r"^ap_out_(\d+)_DL_(START|DEFEAT|TC|UNITS)_(\d+)_\d+_\d+\.trg$", re.IGNORECASE)
+_STATE_DL_RE   = re.compile(r'trQuestVarSet\("APDeathLinkAtLoad", (\d+)\);')
+_DEATH_LINK_SENT_RE = re.compile(r"^ds(\d+)_(\d+)\.wav$", re.IGNORECASE)
+_STATE_DS_RE   = re.compile(r'trQuestVarSet\("APDeathLinkSentAtLoad", (\d+)\);')
+# Trap Link received: tl<tag>_<n>.wav per Trap Link plus one
+# tl<tag>_<n>_d<place>_<digit>.wav per decimal place of its trap type
+# (TRAP_LINK_DIGITS places, 0 = random trap), read like the item mailbox.
+TRAP_LINK_DIGITS   = 2
+_TRAP_LINK_RE      = re.compile(r"^tl(\d+)_(\d+)(?:_d\d_\d)?\.wav$", re.IGNORECASE)
+_STATE_TL_RE       = re.compile(r'trQuestVarSet\("APTrapLinkAtLoad", (\d+)\);')
 LIVE_ITEM_SPARE      = 1024   # spare gAPItems / gAPTrapQueue slots for mid-mission items
 
 # Campaign-screen progress: mission names in the LOCAL AP mod's string table
@@ -569,6 +592,12 @@ VICTORY_LOCATION_IDS: frozenset = frozenset(
 # checked -- which is what lets the client refuse to report a goal that came
 # from anywhere else (replayed inventory, recovered log lines, admin grants).
 GOAL_VICTORY_LOCATION_ID: int = aomLocationData.FOTT_32_VICTORY.id
+
+# Victory location id -> scenario global number (closes a Death Link attempt).
+_VICTORY_SCENARIO: dict = {
+    loc.id: loc.scenario.global_number
+    for loc in aomLocationData if loc.type == aomLocationType.VICTORY
+}
 
 # -----------------------------------------------------------------------
 # Context
@@ -671,6 +700,30 @@ class AoMGameContext:
     # (tag, count): every mission of that tag loaded an aom_state.xs whose
     # APItemsAtLoad is >= count, so mailbox counts at or below it are never read.
     mailbox_floor: tuple = None
+    # Death Link (slot data death_link / restart_sends_death_link /
+    # death_link_traps).  death_link_count = Death Links received under
+    # death_link_tag; death_link_attempt = scenario started and not yet won or
+    # lost (0 = none), so a second START of it is a restart.
+    death_link_on: bool = False
+    restart_sends_death_link: bool = True
+    tc_loss_sends_death_link: bool = True
+    death_link_lose_units: int = 0
+    death_link_traps: list = field(default_factory=list)
+    death_link_tag: int = -1
+    death_link_count: int = 0
+    death_link_sent_count: int = 0          # Death Links sent under death_link_tag
+    death_link_received_at: float = -1e9   # time.monotonic()
+    death_link_sent_at: float = -1e9
+    death_link_attempt: int = 0
+    death_link_signals: list = field(default_factory=list)   # (kind, scenario), oldest first
+    death_link_seen_files: set = field(default_factory=set)
+    # Trap Link (slot data trap_link).  trap_link_count = Trap Links received
+    # under trap_link_tag; trap_link_types[n] = the trap type (0 = random)
+    # of count n, for the digit files.
+    trap_link_on: bool = False
+    trap_link_tag: int = -1
+    trap_link_count: int = 0
+    trap_link_types: dict = field(default_factory=dict)
     # Campaign-screen progress names: enabled LOCAL AP mod roots, and this
     # slot's real locations (server missing + checked at connect).
     local_mod_dirs: list = field(default_factory=list)
@@ -923,8 +976,10 @@ def generate_ap_ai_xs(ctx: AoMGameContext, mods_local_dir: Path) -> None:
 def _get_has_atlantis(ctx: AoMGameContext, received_set: set) -> int:
     """
     Returns 9004 if the player should have Atlantis access, 9000 otherwise.
-    In beat_x_scenarios mode, derives access from the local sent_checks count
-    so the game state matches the UI without relying on AP event locations.
+    In beat_x_scenarios mode, derives access from the Victory locations in
+    sent_checks | server_known_checks (the server's set covers victories
+    another player's collect emptied) so the game state matches the UI
+    without relying on AP event locations.
     In atlantis_key mode, requires the actual item to be received.
     In always_open mode, always returns 9004.
     """
@@ -945,7 +1000,7 @@ def _get_has_atlantis(ctx: AoMGameContext, received_set: set) -> int:
             and (loc.scenario.global_number <= 30
                  or 501 <= loc.scenario.global_number <= 512
                  or 601 <= loc.scenario.global_number <= 604)
-            and loc.id in ctx.sent_checks
+            and (loc.id in ctx.sent_checks or loc.id in ctx.server_known_checks)
         )
         if beaten >= ctx.x_scenarios_threshold:
             return 9004
@@ -1133,6 +1188,15 @@ def write_aom_state(ctx: AoMGameContext) -> None:
     # / aom_state.xs pair still compiles (a missing tag just reads as 0).
     lines.append(f'    trQuestVarSet("APLiveTag", {live_signal_tag(ctx)});')
     lines.append(f'    trQuestVarSet("APItemsAtLoad", {len(ctx.received_items)});')
+    lines.append(f'    trQuestVarSet("APDeathLinkAtLoad", {death_link_count(ctx)});')
+    lines.append(f'    trQuestVarSet("APDeathLinkSentAtLoad", {death_link_sent_count(ctx)});')
+    lines.append(f'    trQuestVarSet("APDeathLinkOn", {1 if ctx.death_link_on else 0});')
+    lines.append(f'    trQuestVarSet("APDeathLinkLoseUnits", {int(ctx.death_link_lose_units)});')
+    lines.append(f'    trQuestVarSet("APTrapLinkAtLoad", {trap_link_count(ctx)});')
+    lines.append(f'    trQuestVarSet("APTrapLinkOn", {1 if ctx.trap_link_on else 0});')
+    lines.append(f'    trQuestVarSet("APDLPoolSize", {len(ctx.death_link_traps)});')
+    for i, trap_type in enumerate(ctx.death_link_traps):
+        lines.append(f'    trQuestVarSet("APDLPool{i}", {int(trap_type)});')
     # Spare slots let APLiveApplyItem append items that arrive mid-mission.
     lines.append(f'    trQuestVarSet("APItemsCap", {total + LIVE_ITEM_SPARE});')
     # Tells APLiveApplyItem that this file's unit gates and age tiers handle
@@ -1648,6 +1712,242 @@ def _state_load_count(path: Path, tag: int) -> "int | None":
     if not m_tag or not m_load or int(m_tag.group(1)) != tag:
         return None
     return int(m_load.group(1))
+
+
+def death_link_count(ctx: AoMGameContext) -> int:
+    """Death Links received under this session's tag.  On the first call for
+    a tag it is read back from the aom_state.xs on disk and any dl files, so a
+    restarted client keeps counting past what a running mission loaded."""
+    tag = live_signal_tag(ctx)
+    if ctx.death_link_tag != tag:
+        ctx.death_link_tag = tag
+        count = 0
+        sent = 0
+        try:
+            with open(ctx.aom_state_file, encoding="utf-8", errors="replace") as fh:
+                head = fh.read(1024)
+            m_tag = _STATE_TAG_RE.search(head)
+            m_dl = _STATE_DL_RE.search(head)
+            m_ds = _STATE_DS_RE.search(head)
+            if m_tag and int(m_tag.group(1)) == tag:
+                if m_dl:
+                    count = int(m_dl.group(1))
+                if m_ds:
+                    sent = int(m_ds.group(1))
+        except OSError:
+            pass
+        for folder in ctx.mailbox_sound_dirs:
+            try:
+                for entry in os.scandir(folder):
+                    m = _DEATH_LINK_RE.match(entry.name)
+                    if m and int(m.group(1)) == tag:
+                        count = max(count, int(m.group(2)))
+                    m = _DEATH_LINK_SENT_RE.match(entry.name)
+                    if m and int(m.group(1)) == tag:
+                        sent = max(sent, int(m.group(2)))
+            except OSError:
+                pass
+        ctx.death_link_count = count
+        ctx.death_link_sent_count = sent
+    return ctx.death_link_count
+
+
+def death_link_sent_count(ctx: AoMGameContext) -> int:
+    """Death Links sent under this session's tag, recovered with death_link_count."""
+    death_link_count(ctx)
+    return ctx.death_link_sent_count
+
+
+def write_death_link_mailbox(ctx: AoMGameContext) -> None:
+    """Create dl<tag>_<n>.wav for the latest Death Link counts in every
+    enabled local AP mod and drop other sessions' dl files.  This session's
+    files stay until AoM is closed (prune_death_link_mailbox): a played WAV
+    stays locked, so a count is never written twice."""
+    tag = live_signal_tag(ctx)
+    count = death_link_count(ctx)
+    sent = death_link_sent_count(ctx)
+    for folder in ctx.mailbox_sound_dirs:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            keep = folder / MAILBOX_KEEPALIVE
+            if not keep.exists():
+                _write_silent_wav(keep, 100)
+            for prefix, last in (("dl", count), ("ds", sent)):
+                for n in range(max(1, last - DEATH_LINK_BACKFILL + 1), last + 1):
+                    target = folder / f"{prefix}{tag}_{n}.wav"
+                    if not target.exists():
+                        _write_silent_wav(target, DEATH_LINK_SOUND_MS)
+        except OSError as ex:
+            logger.warning(f"Death Link: couldn't write to {folder}: {ex}")
+            continue
+        prune_death_link_mailbox(ctx, folder, keep_tag=tag)
+
+
+def prune_death_link_mailbox(ctx: AoMGameContext, folder: Path, keep_tag: int = -1) -> None:
+    """Delete dl files of every tag but `keep_tag` (all of them with -1, once
+    AoM is closed).  A file the game still holds open is left for later."""
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return
+    for entry in entries:
+        m = _DEATH_LINK_RE.match(entry.name) or _DEATH_LINK_SENT_RE.match(entry.name)
+        if not m or int(m.group(1)) == keep_tag:
+            continue
+        try:
+            os.remove(entry.path)
+        except OSError:
+            pass
+
+
+def on_death_link_received(ctx: AoMGameContext) -> None:
+    """A Death Link arrived: the running mission (if any) fires one random
+    hostile god power at once.  A mission loaded later never sees it, since
+    the rewritten aom_state.xs starts it past this count."""
+    if not ctx.death_link_on:
+        return
+    ctx.death_link_count = death_link_count(ctx) + 1
+    ctx.death_link_received_at = time.monotonic()
+    write_death_link_mailbox(ctx)
+    write_aom_state(ctx)
+
+
+def on_death_link_sent(ctx: AoMGameContext) -> None:
+    """A Death Link went out: the running mission plays the send sound."""
+    ctx.death_link_sent_count = death_link_sent_count(ctx) + 1
+    write_death_link_mailbox(ctx)
+    write_aom_state(ctx)
+
+
+def trap_link_count(ctx: AoMGameContext) -> int:
+    """Trap Links received under this session's tag, recovered like
+    death_link_count on the first call for a tag."""
+    tag = live_signal_tag(ctx)
+    if ctx.trap_link_tag != tag:
+        ctx.trap_link_tag = tag
+        ctx.trap_link_types = {}
+        count = 0
+        try:
+            with open(ctx.aom_state_file, encoding="utf-8", errors="replace") as fh:
+                head = fh.read(1024)
+            m_tag = _STATE_TAG_RE.search(head)
+            m_tl = _STATE_TL_RE.search(head)
+            if m_tag and m_tl and int(m_tag.group(1)) == tag:
+                count = int(m_tl.group(1))
+        except OSError:
+            pass
+        for folder in ctx.mailbox_sound_dirs:
+            try:
+                for entry in os.scandir(folder):
+                    m = _TRAP_LINK_RE.match(entry.name)
+                    if m and int(m.group(1)) == tag:
+                        count = max(count, int(m.group(2)))
+            except OSError:
+                pass
+        ctx.trap_link_count = count
+    return ctx.trap_link_count
+
+
+def write_trap_link_mailbox(ctx: AoMGameContext) -> None:
+    """Create the tl files of every Trap Link this client received under the
+    current tag, digit files first, and drop other sessions' tl files."""
+    tag = live_signal_tag(ctx)
+    trap_link_count(ctx)
+    for folder in ctx.mailbox_sound_dirs:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            keep = folder / MAILBOX_KEEPALIVE
+            if not keep.exists():
+                _write_silent_wav(keep, 100)
+            for n, trap_type in sorted(ctx.trap_link_types.items()):
+                for place in range(TRAP_LINK_DIGITS):
+                    digit = (trap_type // 10 ** place) % 10
+                    digit_file = folder / f"tl{tag}_{n}_d{place}_{digit}.wav"
+                    if not digit_file.exists():
+                        _write_silent_wav(digit_file, MAILBOX_DIGIT_MS)
+                target = folder / f"tl{tag}_{n}.wav"
+                if not target.exists():
+                    _write_silent_wav(target, DEATH_LINK_SOUND_MS)
+        except OSError as ex:
+            logger.warning(f"Trap Link: couldn't write to {folder}: {ex}")
+            continue
+        prune_trap_link_mailbox(ctx, folder, keep_tag=tag)
+
+
+def prune_trap_link_mailbox(ctx: AoMGameContext, folder: Path, keep_tag: int = -1) -> None:
+    """Delete tl files of every tag but `keep_tag` (all with -1)."""
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return
+    for entry in entries:
+        m = _TRAP_LINK_RE.match(entry.name)
+        if not m or int(m.group(1)) == keep_tag:
+            continue
+        try:
+            os.remove(entry.path)
+        except OSError:
+            pass
+
+
+def on_trap_link_received(ctx: AoMGameContext, trap_type: int) -> None:
+    """A Trap Link arrived: the running mission (if any) casts that trap
+    (0 = a random one) at once; a mission loaded later never sees it."""
+    if not ctx.trap_link_on:
+        return
+    ctx.trap_link_count = trap_link_count(ctx) + 1
+    ctx.trap_link_types[ctx.trap_link_count] = int(trap_type)
+    write_trap_link_mailbox(ctx)
+    write_aom_state(ctx)
+
+
+def _scenario_name(scenario: int) -> str:
+    from ..locations.Scenarios import aomScenarioData as _Scen
+    return next((s.display_name for s in _Scen if s.global_number == scenario), f"scenario {scenario}")
+
+
+def take_death_link_sends(ctx: AoMGameContext) -> list[str]:
+    """Turn the game's Death Link signals into causes to send.  A Town Center
+    lost within DEATH_LINK_TC_GRACE_S of a received Death Link is that Death
+    Link's doing; nothing is sent within DEATH_LINK_SEND_COOLDOWN_S of the
+    last send; a START of the scenario still in progress is a restart."""
+    signals, ctx.death_link_signals = ctx.death_link_signals, []
+    if not ctx.death_link_on:
+        return []
+    causes = []
+    for kind, scenario in signals:
+        now = time.monotonic()
+        cause = ""
+        if kind == "WIN":
+            if ctx.death_link_attempt == scenario:
+                ctx.death_link_attempt = 0
+            continue
+        if kind == "START":
+            if ctx.restart_sends_death_link and ctx.death_link_attempt == scenario:
+                cause = "restarted"
+            ctx.death_link_attempt = scenario
+        elif kind == "DEFEAT":
+            ctx.death_link_attempt = 0
+            cause = "was defeated in"
+        elif kind == "TC":
+            if not ctx.tc_loss_sends_death_link:
+                continue
+            if now - ctx.death_link_received_at < DEATH_LINK_TC_GRACE_S:
+                logger.info("Death Link: Town Center lost right after a Death Link; not sending one.")
+                continue
+            cause = "lost a Town Center in"
+        elif kind == "UNITS":
+            cause = f"lost {ctx.death_link_lose_units} units in"
+        if not cause:
+            continue
+        if now - ctx.death_link_sent_at < DEATH_LINK_SEND_COOLDOWN_S:
+            logger.info(f"Death Link: {cause.removesuffix(' in')} {_scenario_name(scenario)}, "
+                        f"but one was sent less than 2 minutes ago; not sending another.")
+            continue
+        ctx.death_link_sent_at = now
+        name = ctx.player_names.get(ctx.slot) or ctx.ap_slot or "Someone"
+        causes.append(f"{name} {cause} {_scenario_name(scenario)}")
+    return causes
 
 
 def _lower_mailbox_floor(ctx: AoMGameContext, tag: int, count: int) -> None:
@@ -2405,6 +2705,7 @@ def _remove_settled_live_file(ctx: AoMGameContext, entry: os.DirEntry, now: floa
         else:
             os.remove(entry.path)
         ctx.live_file_sigs.pop(entry.name, None)
+        ctx.death_link_seen_files.discard(entry.name)
     except OSError:
         pass
 
@@ -2432,9 +2733,17 @@ def read_live_checks(ctx: AoMGameContext) -> list[int]:
     for entry in entries:
         if not entry.name.lower().startswith(LIVE_SIGNAL_PREFIX):
             continue
+        d = _LIVE_DL_RE.match(entry.name)
+        if d and int(d.group(1)) == tag and entry.name not in ctx.death_link_seen_files:
+            ctx.death_link_seen_files.add(entry.name)
+            ctx.death_link_signals.append((d.group(2).upper(), int(d.group(3))))
         m = _LIVE_CHECK_RE.match(entry.name)
         if m and int(m.group(1)) == tag:
             loc_id = int(m.group(2))
+            won = _VICTORY_SCENARIO.get(loc_id)
+            if won is not None and entry.name not in ctx.death_link_seen_files:
+                ctx.death_link_seen_files.add(entry.name)
+                ctx.death_link_signals.append(("WIN", won))
             if loc_id not in ctx.sent_checks:
                 new_checks.append(loc_id)
                 ctx.sent_checks.add(loc_id)
@@ -2503,7 +2812,20 @@ async def game_loop(ctx: AoMGameContext) -> None:
             running = await asyncio.get_running_loop().run_in_executor(None, aomr_running)
             if running is False:
                 reset_mailbox_floor(ctx)
+                for folder in ctx.mailbox_sound_dirs:
+                    prune_death_link_mailbox(ctx, folder)
+                    prune_trap_link_mailbox(ctx, folder)
         write_item_mailbox(ctx)
+
+        for cause in take_death_link_sends(ctx):
+            if ctx.client_interface is None:
+                break
+            try:
+                await ctx.client_interface.send_death(cause)
+            except Exception as ex:
+                logger.warning(f"Death Link: send failed: {ex}")
+                continue
+            on_death_link_sent(ctx)
 
         if new_checks and ctx.client_interface is not None:
             for loc_id in new_checks:

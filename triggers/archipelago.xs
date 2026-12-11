@@ -173,6 +173,9 @@ extern int gAPRelicEffAppliedBuildSpeed = 0;
 extern int gAPRelicLastCount           = -1;
 int          gAPTrapsFiredCount  = 0;  // increments each fire; client reads via quest var
 vector       gAPTrapPos         = vector(0, 0, 0);
+vector       gAPTrapPos2        = vector(0, 0, 0);
+// Banner prefix for a trap fired outside the queue (Death Link or Trap Link).
+string       gAPTrapSource      = "Death Link";
 // Building transform data â€" populated by APLoadBuildingTransforms() in aom_state.xs
 
 // Scenario / campaign IDs â€" must be declared before include so aom_state.xs sees them
@@ -2105,6 +2108,50 @@ void APPlayGong()
     gAPGongQuietUntil = xsGetTimeMS() + 4000;
 }
 
+// Item quality as GameClient.item_colour writes it into gAPItemColors (trap
+// wins over progression, which wins over useful; anything else is filler).
+const int cAPItemFiller      = 1;
+const int cAPItemUseful      = 2;
+const int cAPItemTrap        = 3;
+const int cAPItemProgression = 4;
+
+int APItemQuality(int itemId = -1)
+{
+    if (itemId < 0) { return (cAPItemFiller); }
+    if (itemId >= gAPItemColors.size()) { return (cAPItemFiller); }
+    string colour = gAPItemColors[itemId];
+    if (colour == "0.98,0.5,0.45") { return (cAPItemTrap); }
+    if (colour == "0.69,0.6,0.94") { return (cAPItemProgression); }
+    if (colour == "0.43,0.55,0.91") { return (cAPItemUseful); }
+    return (cAPItemFiller);
+}
+
+// One sound per notice, for the batch's best item; the quiet time covers the
+// sound's length so the next mailbox probe can't cut it short.
+void APPlayItemSound(int quality = 1)
+{
+    if (quality == cAPItemProgression)
+    {
+        trSoundPlayFN("campaign\\fott\\cinematics\\fott14\\arrive.mp3");
+        gAPGongQuietUntil = xsGetTimeMS() + 8000;
+    }
+    else if (quality == cAPItemTrap)
+    {
+        trSoundPlayFN("campaign\\fott\\cinematics\\fott20\\arrow1.mp3");
+        gAPGongQuietUntil = xsGetTimeMS() + 1000;
+    }
+    else if (quality == cAPItemUseful)
+    {
+        trSoundPlayFN("campaign\\fott\\cinematics\\fott12\\gong.wav");
+        gAPGongQuietUntil = xsGetTimeMS() + 4500;
+    }
+    else
+    {
+        trSoundPlayFN("events\\god_blessing_circle_complete_2.wav");
+        gAPGongQuietUntil = xsGetTimeMS() + 2500;
+    }
+}
+
 // APCheckLocation â€" public helper called from individual scenario triggers
 // (e.g. relic-garrisoned, objective-completed).  Pushes the location id
 // onto the queued-check QVs which APProcessQueuedCheck drains and prints
@@ -2493,6 +2540,104 @@ int APTrapQueryMythOrUnit(int playerID = 1)
     return (-1);
 }
 
+// Purge only takes heroes, myth units, ships and upgraded infantry / archer /
+// cavalry; on anything else the cast doesn't land (in-game: villagers, a basic
+// soldier and a FotT hero left it unspent).  Heroes last.
+int APTrapQueryPurgeTarget()
+{
+    int uid = APTrapQueryRandom(1, "LogicalTypeMythUnitNotTitan");
+    if (uid < 0) { uid = APTrapQueryRandom(1, "InfantryLineUpgraded"); }
+    if (uid < 0) { uid = APTrapQueryRandom(1, "ArcherLineUpgraded"); }
+    if (uid < 0) { uid = APTrapQueryRandom(1, "CavalryLineUpgraded"); }
+    if (uid < 0) { uid = APTrapQueryRandom(1, "AbstractCloseCombatShip"); }
+    if (uid < 0) { uid = APTrapQueryRandom(1, "AbstractArcherShip"); }
+    if (uid < 0) { uid = APTrapQueryRandom(1, "AbstractSiegeShip"); }
+    if (uid < 0) { uid = APTrapQueryRandom(1, "Hero"); }
+    return (uid);
+}
+
+// Corrupted Ground: a P1 unit with a P2 unit within 20 (both sides inside
+// the 30 radius), else a random P2 unit.
+int APTrapQueryCorruptedGroundTarget()
+{
+    xsSetContextPlayer(1);
+    int qid = kbUnitQueryCreate("APTrapCGQ");
+    kbUnitQuerySetPlayerID(qid, 1);
+    kbUnitQuerySetUnitType(qid, cUnitTypeUnit);
+    kbUnitQuerySetIgnoreKnockedOutUnits(qid, true);
+    kbUnitQuerySetState(qid, cUnitStateAlive);
+    kbUnitQueryExecute(qid);
+    int[] res = kbUnitQueryGetResults(qid);
+    kbUnitQueryDestroy(qid);
+    int sz = res.size();
+    int start = 0;
+    if (sz > 0) { start = xsRandInt(0, sz - 1); }
+    int tries = sz;
+    if (tries > 60) { tries = 60; }
+    int i = 0;
+    for (i = 0; i < tries; i++)
+    {
+        int cand = res[(start + i) % sz];
+        vector pos = kbUnitGetPosition(cand);
+        xsSetContextPlayer(2);
+        int nq = kbUnitQueryCreate("APTrapCGNear");
+        kbUnitQuerySetPlayerID(nq, 2);
+        kbUnitQuerySetUnitType(nq, cUnitTypeUnit);
+        kbUnitQuerySetIgnoreKnockedOutUnits(nq, true);
+        kbUnitQuerySetState(nq, cUnitStateAlive);
+        kbUnitQuerySetPosition(nq, pos);
+        kbUnitQuerySetMaximumDistance(nq, 20.0);
+        int nearCount = kbUnitQueryExecute(nq);
+        kbUnitQueryDestroy(nq);
+        xsSetContextPlayer(1);
+        if (nearCount > 0)
+        {
+            xsSetContextPlayer(12);
+            return (cand);
+        }
+    }
+    xsSetContextPlayer(12);
+    return (APTrapQueryRandom(2, "default"));
+}
+
+// Earth Wall lands only on a finished building of a type in
+// LogicalTypeValidForestProtectionPlacement; among P2's military buildings
+// that leaves out walls, gates, Titan Gates and the like.
+int APTrapQueryEarthWallTarget()
+{
+    xsSetContextPlayer(2);
+    int valid = kbGetUnitTypeID("LogicalTypeValidForestProtectionPlacement");
+    int qid = kbUnitQueryCreate("APTrapEWQ");
+    kbUnitQuerySetPlayerID(qid, 2);
+    kbUnitQuerySetUnitType(qid, kbGetUnitTypeID("MilitaryBuilding"));
+    kbUnitQuerySetState(qid, cUnitStateAlive);
+    kbUnitQueryExecute(qid);
+    int[] res = kbUnitQueryGetResults(qid);
+    kbUnitQueryDestroy(qid);
+    int n = 0;
+    int i = 0;
+    int j = 0;
+    for (i = 0; i < res.size(); i++)
+    {
+        if (kbUnitIsType(res[i], valid) == true) { n++; }
+    }
+    int uid = -1;
+    if (n > 0)
+    {
+        int pick = xsRandInt(0, n - 1);
+        for (j = 0; j < res.size(); j++)
+        {
+            if (kbUnitIsType(res[j], valid) == true)
+            {
+                if (pick == 0) { uid = res[j]; break; }
+                pick--;
+            }
+        }
+    }
+    xsSetContextPlayer(12);
+    return (uid);
+}
+
 string APTrapGetName(int trapType = 0)
 {
     if (trapType == 1)  { return ("Meteor"); }
@@ -2539,7 +2684,24 @@ string APTrapGetName(int trapType = 0)
     if (trapType == 45) { return ("Great Flood"); }
     if (trapType == 46) { return ("Volcano"); }
     if (trapType == 47) { return ("Vanish"); }
+    if (trapType == 48) { return ("Blazing Prairie"); }
+    if (trapType == 49) { return ("Fei Beasts"); }
+    if (trapType == 50) { return ("Earth Wall"); }
     return ("Unknown Trap");
+}
+
+// A plain grant per trap would fill player 12's 4-slot god power bar (a
+// scenario may already use one), so every trap power goes into slot 0.
+// ignoreCooldown false: only then does a landed cast spend its charge, so the
+// used count proves the trap worked (with true the charge stays either way).
+// Unit-target powers (Bolt, Citadel, Traitor, Deconstruction, Purge) only land
+// with their target selected, like the editor's "God Power: Invoke" effect.
+void APTrapCast(string power = "", int target = -1)
+{
+    trGodPowerGrantAtSlot(12, power, 1, 0, 0, false, false);
+    if (target >= 0) { trUnitSelectByID(target); }
+    trGodPowerInvoke(12, power, gAPTrapPos, gAPTrapPos2, false);
+    trUnitSelectClear();
 }
 
 // APTrapExecuteTrap â€" central dispatch for trap effects.  Each branch
@@ -2549,7 +2711,9 @@ string APTrapGetName(int trapType = 0)
 //
 // Args:
 //   trapType â€" 1..N matching cAPTrap* / aomItemData.TRAP_*.trap_type.
-bool APTrapExecuteTrap(int trapType = 0)
+//   fromQueue â€" false for a Death Link trap: it never came from the trap
+//               queue, so it must not tell the client to pop the queue.
+bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true)
 {
     // Targeting â€" every trap needs a valid unit/building for its position.
     // Returning false here lets APTrapTimer push the trap back to the
@@ -2567,10 +2731,10 @@ bool APTrapExecuteTrap(int trapType = 0)
     else if (trapType == 8)
     {
         // Citadel â†’ hostile Town Center: try P2 then P4, P5, P6
-        _uid = APTrapQueryRandom(2, "Town Center");
-        if (_uid < 0) { _uid = APTrapQueryRandom(4, "Town Center"); }
-        if (_uid < 0) { _uid = APTrapQueryRandom(5, "Town Center"); }
-        if (_uid < 0) { _uid = APTrapQueryRandom(6, "Town Center"); }
+        _uid = APTrapQueryRandom(2, "TownCenter");
+        if (_uid < 0) { _uid = APTrapQueryRandom(4, "TownCenter"); }
+        if (_uid < 0) { _uid = APTrapQueryRandom(5, "TownCenter"); }
+        if (_uid < 0) { _uid = APTrapQueryRandom(6, "TownCenter"); }
     }
     else if (trapType == 23 || trapType == 10 || trapType == 14 ||
              trapType == 43 || trapType == 44 || trapType == 45 || trapType == 46)
@@ -2590,6 +2754,30 @@ bool APTrapExecuteTrap(int trapType = 0)
         // Bolt / Traitor â†’ prefer myth units, else any human soldier
         _uid = APTrapQueryMythOrUnit(1);
     }
+    else if (trapType == 15)
+    {
+        // Chaos only lands on military units (in-game: on villagers or buildings
+        // the charge stays unspent).
+        _uid = APTrapQueryRandom(1, "MilitaryUnit");
+    }
+    else if (trapType == 39)
+    {
+        _uid = APTrapQueryPurgeTarget();
+    }
+    else if (trapType == 29)
+    {
+        _uid = APTrapQueryCorruptedGroundTarget();
+    }
+    else if (trapType == 50)
+    {
+        _uid = APTrapQueryEarthWallTarget();
+    }
+    else if (trapType == 18)
+    {
+        // Spider Lair â†’ hostile military, else any hostile unit
+        _uid = APTrapQueryRandom(2, "MilitaryUnit");
+        if (_uid < 0) { _uid = APTrapQueryRandom(2, "default"); }
+    }
     else if (trapType == 47)
     {
         // Vanish â†’ prefer hostile myth unit (P2), else any hostile unit
@@ -2604,72 +2792,239 @@ bool APTrapExecuteTrap(int trapType = 0)
     if (_uid < 0) { return (false); }
 
     gAPTrapPos = trUnitGetPosition(_uid);
+    gAPTrapPos2 = gAPTrapPos;
+    if (trapType == 18)
+    {
+        // Spider Lair is a line power: eggs hatch along a 14-long line through the target.
+        float _theta = xsRandFloat(0.0, 6.28);
+        gAPTrapPos2 = xsVectorTranslateXZ(gAPTrapPos, 7.0, _theta);
+        gAPTrapPos = xsVectorTranslateXZ(gAPTrapPos, -7.0, _theta);
+    }
+    trQuestVarSet("APTrapLastTarget", _uid);
 
     // Announce only when the trap actually fires.
     string _name = APTrapGetName(trapType);
-    trMessageSetText("<color0.788,0.412,0.373>" + _name + " trap triggered</color>", 6);
+    // XS runs "x = a + x" as "x + a": build the prefixed name in a new variable.
+    string _shown = _name;
+    if (fromQueue == false) { _shown = gAPTrapSource + "! " + _name; }
+    trMessageSetText("<color0.788,0.412,0.373>" + _shown + " trap triggered</color>", 6);
+    trSoundPlayFN("campaign\\fott\\cinematics\\fott28_b\\rocktumble.mp3");
+    gAPGongQuietUntil = xsGetTimeMS() + 5500;
 
     // Disable god power blocking before invoke, re-enable after
     trGodPowerEnableBlocking(false);
 
     trUnitSelectClear();
 
-    if (trapType == 1)  { trGodPowerGrant(12, "Meteor",             1, 0, false, false); trGodPowerInvoke(12, "Meteor",             gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 2)  { trGodPowerGrant(12, "LightningStorm",    1, 0, false, false); trGodPowerInvoke(12, "LightningStorm",    gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 3)  { trGodPowerGrant(12, "LocustSwarm",        1, 0, false, false); trGodPowerInvoke(12, "LocustSwarm",        gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 4)  { trGodPowerGrant(12, "Bolt",               1, 0, false, false); trGodPowerInvoke(12, "Bolt",               gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 7)  { trGodPowerGrant(12, "Restoration",        1, 0, false, false); trGodPowerInvoke(12, "Restoration",        gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 8)  { trGodPowerGrant(12, "Citadel",            1, 0, false, false); trGodPowerInvoke(12, "Citadel",            gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 9)  { trGodPowerGrant(12, "Tornado",            1, 0, false, false); trGodPowerInvoke(12, "Tornado",            gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 10) { trGodPowerGrant(12, "Earthquake",         1, 0, false, false); trGodPowerInvoke(12, "Earthquake",         gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 11) { trGodPowerGrant(12, "Curse",              1, 0, false, false); trGodPowerInvoke(12, "Curse",              gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 12) { trGodPowerGrant(12, "PlagueOfSerpents", 1, 0, false, false); trGodPowerInvoke(12, "PlagueOfSerpents", gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 13) { trGodPowerGrant(12, "Implode",            1, 0, false, false); trGodPowerInvoke(12, "Implode",            gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 14) { trGodPowerGrant(12, "TartarianGate",     1, 0, false, false); trGodPowerInvoke(12, "TartarianGate",     gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 15) { trGodPowerGrant(12, "Chaos",              1, 0, false, false); trGodPowerInvoke(12, "Chaos",              gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 16) { trGodPowerGrant(12, "Traitor",            1, 0, false, false); trGodPowerInvoke(12, "Traitor",            gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 17) { trGodPowerGrant(12, "Carnivora",          1, 0, false, false); trGodPowerInvoke(12, "Carnivora",          gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 18) { trGodPowerGrant(12, "SpiderLair",         1, 0, false, false); trGodPowerInvoke(12, "SpiderLair",         gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 19) { trGodPowerGrant(12, "Deconstruction",     1, 0, false, false); trGodPowerInvoke(12, "Deconstruction",     gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 20) { trGodPowerGrant(12, "Fimbulwinter",       1, 0, false, false); trGodPowerInvoke(12, "Fimbulwinter",       gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 21) { trGodPowerGrant(12, "FlamingWeapons",    1, 0, false, false); trGodPowerInvoke(12, "FlamingWeapons",    gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 22) { trGodPowerGrant(12, "Ancestors",          1, 0, false, false); trGodPowerInvoke(12, "Ancestors",          gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 23) { trGodPowerGrant(12, "Pestilence",         1, 0, false, false); trGodPowerInvoke(12, "Pestilence",         gAPTrapPos, gAPTrapPos, true); }
+    if (trapType == 1)  { APTrapCast("Meteor"); }
+    if (trapType == 2)  { APTrapCast("LightningStorm"); }
+    if (trapType == 3)  { APTrapCast("LocustSwarm"); }
+    if (trapType == 4)  { APTrapCast("Bolt", _uid); }
+    if (trapType == 7)  { APTrapCast("Restoration"); }
+    if (trapType == 8)  { APTrapCast("Citadel", _uid); }
+    if (trapType == 9)  { APTrapCast("Tornado"); }
+    if (trapType == 10) { APTrapCast("Earthquake"); }
+    if (trapType == 11) { APTrapCast("Curse"); }
+    if (trapType == 12) { APTrapCast("PlagueOfSerpents"); }
+    if (trapType == 13) { APTrapCast("Implode"); }
+    if (trapType == 14) { APTrapCast("TartarianGate"); }
+    if (trapType == 15) { APTrapCast("Chaos"); }
+    if (trapType == 16) { APTrapCast("Traitor", _uid); }
+    if (trapType == 17) { APTrapCast("Carnivora"); }
+    if (trapType == 18) { APTrapCast("SpiderLair"); }
+    if (trapType == 19) { APTrapCast("Deconstruction", _uid); }
+    if (trapType == 20) { APTrapCast("Fimbulwinter"); }
+    if (trapType == 21) { APTrapCast("FlamingWeapons"); }
+    if (trapType == 22) { APTrapCast("Ancestors"); }
+    if (trapType == 23) { APTrapCast("Pestilence"); }
     if (trapType == 25)
     {
         // Nidhogg: boost LOS so it can see target, then invoke at P1 unit position
         trModifyProtounitData("Nidhogg", 12, 2, 50, 1);  // field 2=LOS, delta=50, relativity=1 (add)
-        trGodPowerGrant(12, "Nidhogg", 1, 0, false, false);
-        trGodPowerInvoke(12, "Nidhogg", gAPTrapPos, gAPTrapPos, true);
+        APTrapCast("Nidhogg");
     }
-    if (trapType == 26) { trGodPowerGrant(12, "Shockwave",          1, 0, false, false); trGodPowerInvoke(12, "Shockwave",          gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 27) { trGodPowerGrant(12, "Tempest",            1, 0, false, false); trGodPowerInvoke(12, "Tempest",            gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 28) { trGodPowerGrant(12, "Inferno",            1, 0, false, false); trGodPowerInvoke(12, "Inferno",            gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 29) { trGodPowerGrant(12, "CorruptedGround",    1, 0, false, false); trGodPowerInvoke(12, "CorruptedGround",    gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 30) { trGodPowerGrant(12, "YinglongsWrath",     1, 0, false, false); trGodPowerInvoke(12, "YinglongsWrath",     gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 31) { trGodPowerGrant(12, "Kusanagi",           1, 0, false, false); trGodPowerInvoke(12, "Kusanagi",           gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 32) { trGodPowerGrant(12, "Swampland",          1, 0, false, false); trGodPowerInvoke(12, "Swampland",          gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 33) { trGodPowerGrant(12, "ThunderBurst",       1, 0, false, false); trGodPowerInvoke(12, "ThunderBurst",       gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 34) { trGodPowerGrant(12, "SmitingGust",        1, 0, false, false); trGodPowerInvoke(12, "SmitingGust",        gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 35) { trGodPowerGrant(12, "DivineSlash",        1, 0, false, false); trGodPowerInvoke(12, "DivineSlash",        gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 36) { trGodPowerGrant(12, "DragonTyphoon",      1, 0, false, false); trGodPowerInvoke(12, "DragonTyphoon",      gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 37) { trProtoUnitSetFlag(12, "InfestedDen", "PlaceAnywhere", true); trGodPowerGrant(12, "Infestation",        1, 0, false, false); trGodPowerInvoke(12, "Infestation",        gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 38) { trGodPowerGrant(12, "Lullaby",            1, 0, false, false); trGodPowerInvoke(12, "Lullaby",            gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 39) { trGodPowerGrant(12, "Purge",              1, 0, false, false); trGodPowerInvoke(12, "Purge",              gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 40) { trGodPowerGrant(12, "EarthMonster",       1, 0, false, false); trGodPowerInvoke(12, "EarthMonster",       gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 41) { trGodPowerGrant(12, "Starfall",           1, 0, false, false); trGodPowerInvoke(12, "Starfall",           gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 42) { trGodPowerGrant(12, "ChickenStorm",       1, 0, false, false); trGodPowerInvoke(12, "ChickenStorm",       gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 43) { trGodPowerGrant(12, "Undermine",          1, 0, false, false); trGodPowerInvoke(12, "Undermine",          gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 44) { trGodPowerGrant(12, "DroughtLand",        1, 0, false, false); trGodPowerInvoke(12, "DroughtLand",        gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 45) { trGodPowerGrant(12, "GreatFlood",         1, 0, false, false); trGodPowerInvoke(12, "GreatFlood",         gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 46) { trGodPowerGrant(12, "Volcano",            1, 0, false, false); trGodPowerInvoke(12, "Volcano",            gAPTrapPos, gAPTrapPos, true); }
-    if (trapType == 47) { trGodPowerGrant(12, "Vanish",             1, 0, false, false); trGodPowerInvoke(12, "Vanish",             gAPTrapPos, gAPTrapPos, true); }
+    if (trapType == 26) { APTrapCast("Shockwave"); }
+    if (trapType == 27) { APTrapCast("Tempest"); }
+    if (trapType == 28) { APTrapCast("Inferno"); }
+    if (trapType == 29) { APTrapCast("CorruptedGround"); }
+    if (trapType == 30) { APTrapCast("YinglongsWrath"); }
+    if (trapType == 31) { APTrapCast("Kusanagi"); }
+    if (trapType == 32) { APTrapCast("Swampland"); }
+    if (trapType == 33) { APTrapCast("ThunderBurst"); }
+    if (trapType == 34) { APTrapCast("SmitingGust"); }
+    if (trapType == 35) { APTrapCast("DivineSlash"); }
+    if (trapType == 36) { APTrapCast("DragonTyphoon"); }
+    if (trapType == 37) { trProtoUnitSetFlag(12, "InfestedDen", "PlaceAnywhere", true); APTrapCast("Infestation"); }
+    if (trapType == 38) { APTrapCast("Lullaby"); }
+    if (trapType == 39) { APTrapCast("Purge", _uid); }
+    if (trapType == 40) { APTrapCast("EarthMonster"); }
+    if (trapType == 41) { APTrapCast("Starfall"); }
+    if (trapType == 42) { APTrapCast("ChickenStorm"); }
+    if (trapType == 43) { APTrapCast("Undermine"); }
+    if (trapType == 44) { APTrapCast("DroughtLand"); }
+    if (trapType == 45) { APTrapCast("GreatFlood"); }
+    if (trapType == 46) { APTrapCast("Volcano"); }
+    if (trapType == 47) { APTrapCast("Vanish"); }
+    if (trapType == 48) { APTrapCast("BlazingPrairie"); }
+    if (trapType == 49) { APTrapCast("VenomBeast"); }
+    if (trapType == 50) { APTrapCast("EarthWall", _uid); }
 
     trGodPowerEnableBlocking(true);
 
     // Signal client â€" log flushed at scenario end, client counts these
-    trExecuteOnAI(12, "APTrapFiredSignal");
+    if (fromQueue == true) { trExecuteOnAI(12, "APTrapFiredSignal"); }
     return (true);
+}
+
+// -----------------------------------------------------------------------
+// Death Link
+// -----------------------------------------------------------------------
+// Received: for every Death Link the client creates a silent sound
+// ap\dl<APLiveTag>_<n>.wav in the local mod's game\sound folder
+// (GameClient.write_death_link_mailbox) and rewrites aom_state.xs with
+// APDeathLinkAtLoad = n.  A mission probes only past the count it loaded, so
+// a Death Link fires once, in the mission that was running, and never again
+// on a restart or a later load.  It fires one random trap from the
+// APDLPool<i> quest vars at once, outside the trap queue.
+// Sent: APDeathLinkSignal writes trigger\ap_out_<tag>_DL_<kind>_<scenario>_<ms>_<rand>.trg
+// (START on load, DEFEAT, TC for a lost Town Center); the client applies the
+// cooldowns and the restart option.
+int  gAPDLKnown       = -1;
+bool gAPDLBusy        = false;
+int  gAPDLStartMs     = 0;
+int  gAPDLEventId     = 30000;
+int  gAPDLTownCenters = -1;
+int  gAPDLUnitsLostBase = 0;
+int  gAPDLUnitsLostLast = 0;
+// Sent: after the client really sends one it adds ap\ds<tag>_<n>.wav; the
+// mailbox probes it after each received-probe miss and plays the send sound.
+int  gAPDSKnown       = -1;
+bool gAPDLProbingSent = false;
+
+// Trap Link received: like Death Link, but each count's trap type is read
+// from ap\tl<tag>_<n>_d<place>_<digit>.wav (GameClient.write_trap_link_mailbox,
+// 2 places, 0 = random trap) and that trap is cast at once.
+int  gAPTLKnown    = -1;
+bool gAPTLBusy     = false;
+int  gAPTLStartMs  = 0;
+int  gAPTLEventId  = 31000;
+int  gAPTLPhase    = 0;
+int  gAPTLPlace    = 0;
+int  gAPTLPlaceVal = 1;
+int  gAPTLDigit    = 0;
+int  gAPTLValue    = 0;
+
+void APDeathLinkSignal(string kind = "")
+{
+    int liveTag = trQuestVarGet("APLiveTag");
+    int stamp = xsGetTimeMS();
+    int nonce = xsRandInt(0, 99999);
+    trExecuteConsoleCommand("uiSaveTriggers(\"ap_out_" + liveTag + "_DL_" + kind + "_" + gAPScenarioId + "_" + stamp + "_" + nonce + "\")");
+}
+
+// A few rerolls when the trap finds no target (no buildings for Earthquake).
+void APDeathLinkFire()
+{
+    int poolSize = trQuestVarGet("APDLPoolSize");
+    int tries = 0;
+    while (tries < 6)
+    {
+        if (poolSize <= 0) { break; }
+        int pick = xsRandInt(0, poolSize - 1);
+        int trapType = trQuestVarGet("APDLPool" + pick);
+        if (APTrapExecuteTrap(trapType, false) == true)
+        {
+            trQuestVarSet("APDLFired", trQuestVarGet("APDLFired") + 1);
+            return;
+        }
+        tries++;
+    }
+    trQuestVarSet("APDLMissed", trQuestVarGet("APDLMissed") + 1);
+}
+
+int APDeathLinkTownCenters()
+{
+    xsSetContextPlayer(1);
+    int qid = kbUnitQueryCreate("APDLTownCenters");
+    kbUnitQuerySetPlayerID(qid, 1);
+    kbUnitQuerySetUnitType(qid, kbGetUnitTypeID("AbstractTownCenter"));
+    kbUnitQuerySetState(qid, cUnitStateAlive);
+    kbUnitQueryExecute(qid);
+    int[] res = kbUnitQueryGetResults(qid);
+    kbUnitQueryDestroy(qid);
+    xsSetContextPlayer(12);
+    return (res.size());
+}
+
+int APDeathLinkUnitsLost()
+{
+    xsSetContextPlayer(1);
+    int lost = kbGetStatValueInt(1, cStatTypeUnitsLost);
+    xsSetContextPlayer(12);
+    return (lost);
+}
+
+// Called from APActivateScenarioStage2.  APTrapLinkOn comes from APInitItems.
+void APTrapLinkStart()
+{
+    if (trQuestVarGet("APTrapLinkOn") != 1) { return; }
+    xsEnableRule("APTrapLinkPoll");
+}
+
+// Called from APActivateScenarioStage2.  APDeathLinkOn comes from APInitItems.
+void APDeathLinkStart()
+{
+    if (trQuestVarGet("APDeathLinkOn") != 1) { return; }
+    gAPDLTownCenters = APDeathLinkTownCenters();
+    trQuestVarSet("APDLTownCenters", gAPDLTownCenters);
+    APDeathLinkSignal("START");
+    xsEnableRule("APDeathLinkPoll");
+    xsEnableRule("APDeathLinkDefeat");
+    xsEnableRule("APDeathLinkTownCenterWatch");
+    if (trQuestVarGet("APDeathLinkLoseUnits") > 0)
+    {
+        gAPDLUnitsLostBase = APDeathLinkUnitsLost();
+        gAPDLUnitsLostLast = gAPDLUnitsLostBase;
+        trQuestVarSet("APDLUnitsLostBase", gAPDLUnitsLostBase);
+        xsEnableRule("APDeathLinkUnitLossWatch");
+    }
+}
+
+rule APDeathLinkUnitLossWatch
+minInterval 1
+inactive
+{
+    if (trPlayerIsDefeated(1) == true) { xsDisableSelf(); return; }
+    int needed = trQuestVarGet("APDeathLinkLoseUnits");
+    int lost = APDeathLinkUnitsLost();
+    // A deleted unit lowers the stat; shift the base so a delete counts as 0.
+    if (lost < gAPDLUnitsLostLast) { gAPDLUnitsLostBase = gAPDLUnitsLostBase - (gAPDLUnitsLostLast - lost); }
+    gAPDLUnitsLostLast = lost;
+    trQuestVarSet("APDLUnitsLostBase", gAPDLUnitsLostBase);
+    if (lost - gAPDLUnitsLostBase < needed) { return; }
+    gAPDLUnitsLostBase = gAPDLUnitsLostBase + needed;
+    trQuestVarSet("APDLUnitsLostBase", gAPDLUnitsLostBase);
+    APDeathLinkSignal("UNITS");
+}
+
+rule APDeathLinkDefeat
+highFrequency
+inactive
+{
+    if (trPlayerIsDefeated(1) == false) { return; }
+    APDeathLinkSignal("DEFEAT");
+    xsDisableSelf();
+}
+
+rule APDeathLinkTownCenterWatch
+minInterval 1
+inactive
+{
+    if (trPlayerIsDefeated(1) == true) { xsDisableSelf(); return; }
+    int centers = APDeathLinkTownCenters();
+    if (centers < gAPDLTownCenters) { APDeathLinkSignal("TC"); }
+    gAPDLTownCenters = centers;
+    trQuestVarSet("APDLTownCenters", centers);
 }
 
 
@@ -3209,10 +3564,11 @@ runImmediately
         trTechSetStatus(1, cTechWatchTower, 2);
     }
 
-    // Allow TartarianGate and Carnivora to place anywhere â€" removes terrain
+    // Allow TartarianGate, Carnivora and Volcano to place anywhere â€" removes terrain
     // restrictions that prevent these god powers from invoking in some scenarios.
     trProtoUnitSetFlag(12, "TartarianGatePlacement", "PlaceAnywhere", true);
     trProtoUnitSetFlag(12, "Carnivora",     "PlaceAnywhere", true);
+    trProtoUnitSetFlag(12, "Volcano",       "PlaceAnywhere", true);
 
     gAPRandomMajorGods = (gAPItemCount > 5 && gAPItems[5] == 9010);
 
@@ -3642,6 +3998,8 @@ runImmediately
     // in the generated ap_ai_runtime.xs).
     trExecuteOnAI(12, "APVersionSignal");
     xsEnableRule("APItemMailboxPoll");
+    APDeathLinkStart();
+    APTrapLinkStart();
     if (gAPScenarioId == 512) { xsEnableRule("APNA12ExtraGodPowers"); }
     trMusicPlayCurrent();
     xsDisableSelf();
@@ -5498,6 +5856,9 @@ int APTrapTypeForItem(int itemId = -1)
     if ((itemId >= 9980) && (itemId <= 9995)) { return (itemId - 9979); }
     if ((itemId >= 9950) && (itemId <= 9979)) { return (itemId - 9933); }
     if (itemId == 9940) { return (47); }
+    if (itemId == 9941) { return (48); }
+    if (itemId == 9942) { return (49); }
+    if (itemId == 9943) { return (50); }
     return (0);
 }
 
@@ -5822,6 +6183,7 @@ int    gAPMailBatchRestart = 0;
 int    gAPMailBatchNamed   = 0;
 int    gAPMailBatchChatted = 0;
 int    gAPMailBatchGonged  = 0;   // own items whose check already gonged
+int    gAPMailBatchBest    = 0;   // best APItemQuality among the batch's other items
 int    gAPMailBatchQuiet   = 0;   // own items the check toast already named
 int    gAPMailBatchRevive  = 0;   // starting armies waiting for the spawn unit
 string gAPMailNamesHead    = "";
@@ -5952,7 +6314,7 @@ void APMailboxNotice()
     }
     else if (restartText == "") { trMessageSetText(noticeText, 8); }
     else { trMessageSetText(noticeText + "\n\n" + APMailWhite(restartText), 15); }
-    if (batch > gAPMailBatchGonged) { APPlayGong(); }
+    if (batch > gAPMailBatchGonged) { APPlayItemSound(gAPMailBatchBest); }
 
     // Items without their own chat line (past cAPMailChatLines, or no names
     // in an older aom_state.xs) get one summary line.
@@ -5976,6 +6338,7 @@ void APMailboxNotice()
     gAPMailBatchNamed   = 0;
     gAPMailBatchChatted = 0;
     gAPMailBatchGonged  = 0;
+    gAPMailBatchBest    = 0;
     gAPMailBatchQuiet   = 0;
     gAPMailBatchRevive  = 0;
     gAPMailBatchSenderReads = 0;
@@ -6002,6 +6365,8 @@ void APMailboxItemDone(int itemId = -1, int senderSlot = -1)
     }
     else
     {
+        int quality = APItemQuality(itemId);
+        if (quality > gAPMailBatchBest) { gAPMailBatchBest = quality; }
         if (gAPMailBatch == gAPMailBatchQuiet) { gAPMailBatchSlot = senderSlot; }
         if (senderSlot != gAPMailBatchSlot) { gAPMailBatchMixed = true; }
         if (senderSlot < 0) { gAPMailBatchMixed = true; }
@@ -6160,6 +6525,10 @@ inactive
     // elapsed time is computed first.
     int sinceStart = xsGetTimeMS() - gAPMailStartMs;
     if ((gAPMailBusy == true) && (sinceStart < 15000)) { return; }
+    int dlSince = xsGetTimeMS() - gAPDLStartMs;
+    if ((gAPDLBusy == true) && (dlSince < 15000)) { return; }
+    int tlSince = xsGetTimeMS() - gAPTLStartMs;
+    if ((gAPTLBusy == true) && (tlSince < 15000)) { return; }
     if (gAPMailKnown < 0)
     {
         int loadedCount = trQuestVarGet("APItemsAtLoad");
@@ -6168,6 +6537,180 @@ inactive
         gAPMailPrevSender = loadedSender;
     }
     APMailboxProbe();
+}
+
+// Death Link mailbox (see APDeathLinkSignal for the protocol).
+void APDeathLinkProbe()
+{
+    int now = xsGetTimeMS();
+    if (now < gAPGongQuietUntil) { gAPDLBusy = false; return; }
+    gAPDLBusy = true;
+    gAPDLStartMs = now;
+    gAPDLEventId = gAPDLEventId + 1;
+    if (gAPDLEventId > 30999) { gAPDLEventId = 30000; }
+    int liveTag = trQuestVarGet("APLiveTag");
+    trEventSetHandler(gAPDLEventId, "APDeathLinkSoundDone");
+    if (gAPDLProbingSent == true)
+    {
+        int sentCount = gAPDSKnown + 1;
+        trSoundPlayFN("ap\\ds" + liveTag + "_" + sentCount + ".wav", gAPDLEventId);
+        return;
+    }
+    int probeCount = gAPDLKnown + 1;
+    trSoundPlayFN("ap\\dl" + liveTag + "_" + probeCount + ".wav", gAPDLEventId);
+}
+
+void APDeathLinkSoundDone(int eventID = -1)
+{
+    if (eventID != gAPDLEventId) { return; }
+    int elapsed = xsGetTimeMS() - gAPDLStartMs;
+    gAPDLBusy = false;
+    if (gAPDLProbingSent == true)
+    {
+        if (elapsed < 250) { gAPDLProbingSent = false; return; }
+        gAPDSKnown++;
+        trQuestVarSet("APDSKnown", gAPDSKnown);
+        trSoundPlayFN("campaign\\fott\\cinematics\\fott29_b\\explosion.mp3");
+        gAPGongQuietUntil = xsGetTimeMS() + 8500;
+        APDeathLinkProbe();
+        return;
+    }
+    if (elapsed < 250)
+    {
+        gAPDLProbingSent = true;
+        APDeathLinkProbe();
+        return;
+    }
+    gAPDLKnown++;
+    trQuestVarSet("APDLKnown", gAPDLKnown);
+    APDeathLinkFire();
+    APDeathLinkProbe();
+}
+
+rule APDeathLinkPoll
+minInterval 2
+inactive
+{
+    if (gAPDLKnown < 0)
+    {
+        int atLoad = trQuestVarGet("APDeathLinkAtLoad");
+        gAPDLKnown = atLoad;
+        trQuestVarSet("APDLKnown", gAPDLKnown);
+        gAPDSKnown = trQuestVarGet("APDeathLinkSentAtLoad");
+        trQuestVarSet("APDSKnown", gAPDSKnown);
+    }
+    // XS mis-parses arithmetic inside a && condition (Error 0308).
+    int sinceStart = xsGetTimeMS() - gAPDLStartMs;
+    if ((gAPDLBusy == true) && (sinceStart < 15000)) { return; }
+    // Each probe is a sound and a new one cuts the one playing, so the item
+    // mailbox and this mailbox never probe at the same time.
+    int mailSince = xsGetTimeMS() - gAPMailStartMs;
+    if ((gAPMailBusy == true) && (mailSince < 15000)) { return; }
+    int tlSince = xsGetTimeMS() - gAPTLStartMs;
+    if ((gAPTLBusy == true) && (tlSince < 15000)) { return; }
+    APDeathLinkProbe();
+}
+
+// Trap Link mailbox (see gAPTLKnown).
+void APTrapLinkProbe()
+{
+    int now = xsGetTimeMS();
+    if (now < gAPGongQuietUntil) { gAPTLBusy = false; return; }
+    gAPTLBusy = true;
+    gAPTLStartMs = now;
+    gAPTLEventId = gAPTLEventId + 1;
+    if (gAPTLEventId > 31999) { gAPTLEventId = 31000; }
+    int liveTag = trQuestVarGet("APLiveTag");
+    int probeCount = gAPTLKnown + 1;
+    string sound = "ap\\tl" + liveTag + "_" + probeCount;
+    if (gAPTLPhase == 1) { sound = sound + "_d" + gAPTLPlace + "_" + gAPTLDigit; }
+    trEventSetHandler(gAPTLEventId, "APTrapLinkSoundDone");
+    trSoundPlayFN(sound + ".wav", gAPTLEventId);
+}
+
+// Type 0 = a random trap from the Death Link pool, rerolled when it finds
+// no target.
+void APTrapLinkFire(int trapType = 0)
+{
+    gAPTrapSource = "Trap Link";
+    bool fired = false;
+    if (trapType > 0) { fired = APTrapExecuteTrap(trapType, false); }
+    else
+    {
+        int poolSize = trQuestVarGet("APDLPoolSize");
+        int tries = 0;
+        while (tries < 6)
+        {
+            if (poolSize <= 0) { break; }
+            int pick = xsRandInt(0, poolSize - 1);
+            int poolType = trQuestVarGet("APDLPool" + pick);
+            if (APTrapExecuteTrap(poolType, false) == true) { fired = true; break; }
+            tries++;
+        }
+    }
+    gAPTrapSource = "Death Link";
+    if (fired == true) { trQuestVarSet("APTLFired", trQuestVarGet("APTLFired") + 1); }
+    else { trQuestVarSet("APTLMissed", trQuestVarGet("APTLMissed") + 1); }
+}
+
+void APTrapLinkSoundDone(int eventID = -1)
+{
+    if (eventID != gAPTLEventId) { return; }
+    int elapsed = xsGetTimeMS() - gAPTLStartMs;
+    gAPTLBusy = false;
+    bool present = (elapsed >= 250);
+    if (gAPTLPhase == 0)
+    {
+        if (present == false) { return; }
+        gAPTLPhase = 1;
+        gAPTLPlace = 0;
+        gAPTLPlaceVal = 1;
+        gAPTLDigit = 0;
+        gAPTLValue = 0;
+        APTrapLinkProbe();
+        return;
+    }
+    if (present == true)
+    {
+        gAPTLValue = gAPTLValue + gAPTLDigit * gAPTLPlaceVal;
+        gAPTLPlace++;
+        gAPTLPlaceVal = gAPTLPlaceVal * 10;
+        gAPTLDigit = 0;
+        if (gAPTLPlace >= 2)
+        {
+            gAPTLPhase = 0;
+            gAPTLKnown++;
+            trQuestVarSet("APTLKnown", gAPTLKnown);
+            trQuestVarSet("APTLLastType", gAPTLValue);
+            APTrapLinkFire(gAPTLValue);
+        }
+        APTrapLinkProbe();
+        return;
+    }
+    gAPTLDigit++;
+    // No digit file answered (a pause can make one look missing): reread
+    // this count from the start on the next poll.
+    if (gAPTLDigit > 9) { gAPTLPhase = 0; return; }
+    APTrapLinkProbe();
+}
+
+rule APTrapLinkPoll
+minInterval 2
+inactive
+{
+    if (gAPTLKnown < 0)
+    {
+        int atLoad = trQuestVarGet("APTrapLinkAtLoad");
+        gAPTLKnown = atLoad;
+        trQuestVarSet("APTLKnown", gAPTLKnown);
+    }
+    int sinceStart = xsGetTimeMS() - gAPTLStartMs;
+    if ((gAPTLBusy == true) && (sinceStart < 15000)) { return; }
+    int mailSince = xsGetTimeMS() - gAPMailStartMs;
+    if ((gAPMailBusy == true) && (mailSince < 15000)) { return; }
+    int dlSince = xsGetTimeMS() - gAPDLStartMs;
+    if ((gAPDLBusy == true) && (dlSince < 15000)) { return; }
+    APTrapLinkProbe();
 }
 
 // -----------------------------------------------------------------------

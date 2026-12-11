@@ -47,7 +47,7 @@
 #     5000-5009 Villager carry / cost                               (filler)
 #     5015-5027 Hero "Joins" + myth unit unlocks                    (useful/progression)
 #     5100-5103 Starting tech grants                                (useful/filler)
-#     9950-9995 Traps                                               (trap)
+#     9940-9995 Traps                                               (trap)
 #     9997-9999 Special: ProgressiveShopInfo, Gem, Victory          (locked placements)
 #
 # When adding a new item, pick the next free id within the matching band — and
@@ -755,6 +755,9 @@ class aomItemData(enum.IntEnum):
     TRAP_GREAT_FLOOD     = 9978, "Trap: Great Flood",       Trap(trap_type=45)
     TRAP_VOLCANO         = 9979, "Trap: Volcano",           Trap(trap_type=46)
     TRAP_VANISH          = 9940, "Trap: Vanish",            Trap(trap_type=47)
+    TRAP_BLAZING_PRAIRIE = 9941, "Trap: Blazing Prairie",   Trap(trap_type=48)
+    TRAP_FEI_BEASTS      = 9942, "Trap: Fei Beasts",        Trap(trap_type=49)
+    TRAP_EARTH_WALL      = 9943, "Trap: Earth Wall",        Trap(trap_type=50)
 
 
     # -----------------------------------------------------------------------

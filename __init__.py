@@ -184,6 +184,11 @@ from .Options import (Random_Major_Gods, ForceDifferentGod,
     FottEgyptianCampaign,
     FottNorseCampaign,
     MaxKeysOnKeyrings,
+    DeathLink,
+    RestartSendsDeathLink,
+    LoseTownCenterSendsDeathLink,
+    LoseXUnits,
+    TrapLink,
 )
 from .items import Items
 from .locations import Campaigns, Locations
@@ -248,7 +253,23 @@ class aomWebWorld(WebWorld):
             LargestStartingHumanArmySize,
             LargestStartingMythUnitArmySize,
         ]),
+        OptionGroup("Death Link", [
+            DeathLink,
+            RestartSendsDeathLink,
+            LoseTownCenterSendsDeathLink,
+            LoseXUnits,
+            TrapLink,
+        ]),
     ] if OptionGroup is not None else []
+
+
+_DISABLED_TRAPS: set = {
+    "Trap: Spawn Units",      # not implemented (trap_type 5)
+    "Trap: Transform Drops",  # not implemented (trap_type 6)
+
+    "Trap: Flaming Weapons",  # fails to cast
+    "Trap: Bronze",           # can't cast on allies
+}
 
 
 
@@ -733,15 +754,9 @@ class aomWorld(World):
         if not non_gem:
             non_gem = [item.item_name for item in Items.filler_items
                        if not isinstance(item.type, Items.Gem)]
-        # gems_as_filler (opt-in) lets Gems pad framework-level filler requests
-        # (start_inventory_from_pool swaps, item_links, other slots pulling
-        # filler) — only meaningful when the Gem Shop is on so the Gem has value.
-        gems_as_filler = bool(
-            getattr(self.options, "gems_as_filler", None)
-            and self.options.gems_as_filler.value
-        )
-        if gems_as_filler and getattr(self, "gem_shop_enabled", False):
-            return self.random.choice(non_gem + [Items.aomItemData.GEM.item_name])
+        # Never a Gem, even with gems_as_filler: the shop is sized in
+        # generate_early for an exact gem total, and framework filler requests
+        # come too late to grow it.
         return self.random.choice(non_gem)
 
     def generate_early(self) -> None:
@@ -917,6 +932,12 @@ class aomWorld(World):
             and s.campaign not in self.disabled_campaigns
             and s.global_number not in self.excluded_scenarios
         )
+        # gems_as_filler: create_items turns filler into Gems, so the shop is
+        # sized for them here, before the pool exists.
+        self.filler_gem_count: int = 0
+        if self.gem_shop_enabled and bool(self.options.gems_as_filler.value):
+            self.filler_gem_count = self._estimate_filler_gems(self.shop_gem_count)
+        self.shop_gem_count += self.filler_gem_count
         self.shop_small_seed: bool = self.shop_gem_count <= Locations.SMALL_SEED_MAX_GEMS
         # Small seeds open only as many shops as can each offer 2+ buttons.
         self.shop_open_tiers: int = len(Locations.PROGRESSIVE_INFO_TIERS)
@@ -1072,6 +1093,35 @@ class aomWorld(World):
         # A-D slot plus every E card.  Must run after gem_shop_enabled and
         # disabled_campaigns are settled.
         self._generate_shop_e()
+        # Filler Gems may land in shops A-D only when victory Gems alone buy
+        # every A-D button; otherwise a Gem inside a button could leave that
+        # button unbuyable once the player runs dry.
+        self.filler_gems_in_shops: bool = bool(
+            self.filler_gem_count and self.shop_e_enabled
+            and self.shop_gem_count - self.filler_gem_count >= self.shop_ad_cost()
+        )
+
+    def _estimate_filler_gems(self, victory_gems: int = 0) -> int:
+        """10% (min 1) of the pool filler create_items will build.  The shop
+        must be sized before the pool exists, so the filler count is
+        estimated from the pool's location count: useful + progression items
+        take ~60% of a small pool and saturate near 122 slots, and traps
+        replace filler at trap_percentage.  The extra Gems can open another
+        small-seed shop (15 more slots), so this repeats until stable."""
+        trap_share = self.options.trap_percentage.value / 100
+        n = 0
+        for _ in range(5):
+            total = victory_gems + n
+            open_tiers = len(Locations.PROGRESSIVE_INFO_TIERS)
+            if total <= Locations.SMALL_SEED_MAX_GEMS:
+                open_tiers = min(open_tiers, max(1, total // 2))
+            pool = len(self._checks()) - 1 - victory_gems + Locations.ITEMS_PER_SHOP * open_tiers
+            filler = max(0.4 * pool, pool - 122) * (1 - trap_share)
+            new_n = max(1, _round_half_up(filler / 10))
+            if new_n == n:
+                break
+            n = new_n
+        return n
 
     def _pick_scenarios(self) -> None:
         """max_scenarios: keep a random subset of the eligible scenarios
@@ -2543,16 +2593,9 @@ class aomWorld(World):
         #      all_god_power_names.txt.
         # The trap is auto-included here on next generation; no edit to this
         # file needed.  To EXCLUDE a trap (buggy / non-castable in current
-        # build), add its item_name to `_DISABLED_TRAPS` below — keeps the
-        # item in the catalog (so existing seeds don't break) but removes it
-        # from the active trap pool.
-        _DISABLED_TRAPS: set = {
-            "Trap: Spawn Units",      # not implemented (trap_type 5)
-            "Trap: Transform Drops",  # not implemented (trap_type 6)
-            "Trap: Spider Lair",      # buggy
-            "Trap: Flaming Weapons",  # fails to cast
-            "Trap: Bronze",           # can't cast on allies
-        }
+        # build), add its item_name to the module-level `_DISABLED_TRAPS` —
+        # keeps the item in the catalog (so existing seeds don't break) but
+        # removes it from the active trap pool.
         _trap_deck_base = [
             it.item_name for it in Items.aomItemData
             if it.type_data == Items.Trap
@@ -2703,7 +2746,8 @@ class aomWorld(World):
             - _strict_filler_only_count
             - _excluded_count
             - len(progression_pool)
-            - _safety,
+            - _safety
+            - self.filler_gem_count,
         )
         if len(all_useful) > useful_capacity:
             _trimmed = len(all_useful) - useful_capacity
@@ -2819,6 +2863,26 @@ class aomWorld(World):
             logger.info(
                 f"AoMR: human starting-army throttle — kept {_human_keep} of "
                 f"{_human_total} ({_n_eco} economy)."
+            )
+
+        # gems_as_filler: exactly filler_gem_count pool items become Gems, as
+        # the shop was sized for that total.  Filler first; traps, then useful
+        # items only if the estimate outran the real filler.
+        if self.filler_gem_count:
+            _filler_names = {it.item_name for it in Items.filler_items}
+            _filler_spots = [i for i, it in enumerate(itempool) if it.name in _filler_names]
+            _gem_spots = self.random.sample(_filler_spots, min(self.filler_gem_count, len(_filler_spots)))
+            for _kind in (ItemClassification.trap, ItemClassification.useful):
+                _short = self.filler_gem_count - len(_gem_spots)
+                if _short <= 0:
+                    break
+                _more = [i for i, it in enumerate(itempool) if it.classification == _kind]
+                _gem_spots += self.random.sample(_more, min(_short, len(_more)))
+            for i in _gem_spots:
+                itempool[i] = self.create_item(Items.aomItemData.GEM.item_name)
+            logger.info(
+                f"AoMR: gems_as_filler turned {len(_gem_spots)} of {len(_filler_spots)} "
+                "pool filler items into Gems."
             )
 
         if len(itempool) != visible_location_count:
@@ -2989,6 +3053,16 @@ class aomWorld(World):
         data["archaic_forbids"]       = self.archaic_forbids
         data["god_power_assignments"] = self.god_power_assignments
         data["trap_percentage"]       = int(self.options.trap_percentage.value)
+        data["death_link"]            = bool(self.options.death_link.value)
+        data["restart_sends_death_link"] = bool(self.options.restart_sends_death_link.value)
+        data["lose_town_center_sends_death_link"] = bool(self.options.lose_town_center_sends_death_link.value)
+        data["lose_x_units"]          = int(self.options.lose_x_units.value)
+        data["trap_link"]             = bool(self.options.trap_link.value)
+        data["death_link_traps"] = sorted(
+            it.type.trap_type for it in Items.aomItemData
+            if it.type_data == Items.Trap
+            and it.item_name not in _DISABLED_TRAPS
+        )
         data["individual_location_logic"] = bool(self.options.individual_location_logic.value)
 
         # Scenario unlock items: per-scenario keys (max==1) or Key Rings (max>=2).

@@ -2203,6 +2203,8 @@ def set_shop_rules(world) -> None:
             loc.item_rule = lambda item: item.classification in (
                 ItemClassification.filler, ItemClassification.useful, ItemClassification.trap
             )
+        if getattr(world, "filler_gem_count", 0) and not world.filler_gems_in_shops:
+            forbid_item(loc, aomItemData.GEM.item_name, player)
 
     # Shop E item rules are not set here — the card locations are fully
     # force-placed via `place_shop_e_items`, so AP's fill never sees them.
@@ -2220,9 +2222,18 @@ def set_shop_rules(world) -> None:
     # conservative count (it doesn't credit FOTT_31's gem).  Shop E only
     # exists when the gem budget exceeds the A-D cost, which guarantees at
     # least this many non-Final victories are available.
+    # Filler Gems (gems_as_filler) can open Shop E on a seed with fewer
+    # non-Final wins than the A-D cost; logic can't count those useful Gems,
+    # so the gate caps at every non-Final win.
     shop_e_ids = getattr(world, "shop_e_active_ids", None) or set()
     if shop_e_ids:
-        ad_cost = world.shop_ad_cost()
+        non_final_wins = sum(
+            1 for s in aomScenarioData
+            if s.campaign.name != "FOTT_FINAL"
+            and s.campaign not in world.disabled_campaigns
+            and s.global_number not in world.excluded_scenarios
+        )
+        ad_cost = min(world.shop_ad_cost(), non_final_wins)
         for loc_id in shop_e_ids:
             name = location_id_to_name.get(loc_id)
             if not name:

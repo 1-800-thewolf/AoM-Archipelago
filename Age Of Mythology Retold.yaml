@@ -388,6 +388,37 @@ Age Of Mythology Retold:
     random-high: 0 # random value weighted towards higher values
     random-range-0-10: 0 # random value between 0 and 10
 
+  death_link:
+    # When you die, everyone who enabled death link dies. Of course, the reverse is true too.
+    # In AoM you "die" when you are defeated or lose a Town Center (see lose_town_center_sends_death_link). A Death Link you receive
+    # fires a random hostile god power on you right away.
+    'false': 50
+    'true': 0
+
+  restart_sends_death_link:
+    # Restarting a mission counts as a death and sends a Death Link.
+    # Only matters when Death Link is on. Quitting a mission and starting the same one again also counts as a restart.
+    'false': 0
+    'true': 50
+
+  lose_town_center_sends_death_link:
+    # Losing a Town Center counts as a death and sends a Death Link.
+    # Only matters when Death Link is on. Being defeated still sends Death Link.
+    'false': 0
+    'true': 50
+
+  lose_x_units:
+    # Losing this many units in a mission sends a Death Link, then the count starts over. 0 turns this off.
+    # Only matters when Death Link is on. Counts the game's own Units Lost stat (the number on the post-game stats screen).
+    #
+    # You can define additional values between the minimum and maximum values.
+    # Minimum value is 0
+    # Maximum value is 300
+    0: 50
+    random: 0
+    random-low: 0
+    random-high: 0
+
   force_local_filler:
     # When enabled, all filler items are forced to stay in your own game (placed only at your own locations).
     # Useful if you prefer not to send filler to other players.

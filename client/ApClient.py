@@ -63,7 +63,7 @@ from NetUtils import ClientStatus, NetworkItem
 
 from ..items.Items import aomItemData
 from .ApGui import AoMManager
-from .GameClient import AOMR_EXE_NAME, AoMGameContext, aomr_running, game_loop, generate_ap_ai_xs, on_items_received, resolve_ci
+from .GameClient import AOMR_EXE_NAME, AoMGameContext, aomr_running, game_loop, generate_ap_ai_xs, on_death_link_received, on_items_received, on_trap_link_received, resolve_ci
 
 logger = logging.getLogger("Client")
 
@@ -656,7 +656,8 @@ def _resolve_mods_local_dir(user_folder: str) -> Path:
 def _count_beaten_scenarios(ctx: "AoMContext") -> int:
     """
     Counts how many non-final scenarios the player has beaten by checking
-    which Victory location IDs are in sent_checks.
+    which Victory location IDs are in sent_checks or server_known_checks
+    (a Victory location emptied by another player's collect counts too).
     Completion locations have address=None (they are AP events, never sent
     as LocationChecks). Victory locations are real addressed locations that
     ARE sent when the player wins a scenario, so they appear in sent_checks.
@@ -665,13 +666,14 @@ def _count_beaten_scenarios(ctx: "AoMContext") -> int:
     excluded.
     """
     from ..locations.Locations import aomLocationData, aomLocationType
+    checked = ctx.game_ctx.sent_checks | ctx.game_ctx.server_known_checks
     beaten = 0
     for loc in aomLocationData:
         if loc.type != aomLocationType.VICTORY:
             continue
         gn = loc.scenario.global_number
         counts = (gn <= 30) or (501 <= gn <= 512) or (601 <= gn <= 604)
-        if counts and loc.id in ctx.game_ctx.sent_checks:
+        if counts and loc.id in checked:
             beaten += 1
     return beaten
 
@@ -2073,6 +2075,8 @@ class AoMContext(CommonContext):
             client_interface=self,
         )
         self._game_loop_task: Optional[asyncio.Task] = None
+        # Bounce times of our own Trap Links, so the server's echo is ignored.
+        self._trap_link_sent: set = set()
         # One auto-launch of the game per client session, on first slot connect.
         self._auto_launched = False
         # Set from the Connected packet; see _report_goal_if_earned.
@@ -2180,6 +2184,8 @@ class AoMContext(CommonContext):
             self._handle_received_items(args)
         if cmd == "LocationInfo":
             self._on_location_info(args)
+        if cmd == "Bounced" and "TrapLink" in args.get("tags", []):
+            self._on_trap_link(args.get("data", {}))
         if cmd == "RoomUpdate" and "checked_locations" in args:
             self._on_server_checked(args["checked_locations"])
         if cmd in ("Retrieved", "SetReply"):
@@ -2197,6 +2203,7 @@ class AoMContext(CommonContext):
         self.game_ctx.server_known_checks |= new
         if new <= self.game_ctx.sent_checks:
             return
+        _update_atlantis_ui(self)
         from .GameClient import write_aom_state
         try:
             write_aom_state(self.game_ctx)
@@ -2364,6 +2371,14 @@ class AoMContext(CommonContext):
         raw_gods = slot_data.get("god_assignments", {})
         self.game_ctx.god_assignments = {int(k): int(v) for k, v in raw_gods.items()} if raw_gods else {}
         self.game_ctx.trap_percentage = int(slot_data.get("trap_percentage", 0))
+        self.game_ctx.death_link_on = bool(slot_data.get("death_link", False))
+        self.game_ctx.restart_sends_death_link = bool(slot_data.get("restart_sends_death_link", True))
+        self.game_ctx.tc_loss_sends_death_link = bool(slot_data.get("lose_town_center_sends_death_link", True))
+        self.game_ctx.death_link_lose_units = int(slot_data.get("lose_x_units", 0))
+        self.game_ctx.death_link_traps = [int(t) for t in slot_data.get("death_link_traps", [])]
+        Utils.async_start(self.update_death_link(self.game_ctx.death_link_on))
+        self.game_ctx.trap_link_on = bool(slot_data.get("trap_link", False))
+        Utils.async_start(self.update_trap_link(self.game_ctx.trap_link_on))
         self.game_ctx.points_scale = float(slot_data.get("points_scale", 1.0))
         self.game_ctx.individual_location_logic = bool(slot_data.get("individual_location_logic", False))
         raw_minor = slot_data.get("minor_god_assignments", {})
@@ -2720,6 +2735,7 @@ class AoMContext(CommonContext):
                     new_traps.append(_item_data.type.trap_type)
             if new_traps:
                 self.game_ctx.trap_queue.extend(new_traps)
+                self.send_trap_links(new_traps)
                 save_trap_state(self.game_ctx)
                 write_aom_state(self.game_ctx)
                 logger.debug(f"Traps queued: {new_traps} (total: {len(self.game_ctx.trap_queue)})")
@@ -2827,6 +2843,70 @@ class AoMContext(CommonContext):
                 _update_atlantis_ui(self)
 
         await self.send_msgs([{"cmd": "LocationChecks", "locations": locations_to_send}])
+
+    async def update_trap_link(self, on: bool) -> None:
+        old_tags = self.tags.copy()
+        if on:
+            self.tags.add("TrapLink")
+        else:
+            self.tags -= {"TrapLink"}
+        if old_tags != self.tags and self.server and not self.server.socket.closed:
+            await self.send_msgs([{"cmd": "ConnectUpdate", "tags": self.tags}])
+
+    def _on_trap_link(self, data: dict) -> None:
+        """Another game's trap: cast the AoM trap picked for its name."""
+        if not self.game_ctx.trap_link_on:
+            return
+        source = data.get("source", "")
+        if source == self.player_names.get(self.slot) and data.get("time") in self._trap_link_sent:
+            return
+        name = str(data.get("trap_name", ""))
+        from ..items.TrapLink import TRAP_LINK_RECEIVE
+        from ..items.Items import aomItemData, Trap as _Trap
+        aom_trap = TRAP_LINK_RECEIVE.get(name.strip().lower())
+        if aom_trap is None:
+            logger.info(f"Trap Link: {source} sent {name}; Age of Mythology has no trap for it.")
+            return
+        if aom_trap == "Random trap":
+            trap_type = 0
+        else:
+            item = next((it for it in aomItemData if it.item_name == f"Trap: {aom_trap}"), None)
+            if item is None or not isinstance(item.type, _Trap):
+                return
+            trap_type = item.type.trap_type
+            if trap_type not in self.game_ctx.death_link_traps:
+                logger.info(f"Trap Link: {source} sent {name}; {aom_trap} is turned off in this build.")
+                return
+        logger.info(f"Trap Link: {source} sent {name} -> {aom_trap}. "
+                    f"If you're in a mission, it strikes you now.")
+        on_trap_link_received(self.game_ctx, trap_type)
+
+    def send_trap_links(self, trap_types: list) -> None:
+        if not self.game_ctx.trap_link_on or not trap_types:
+            return
+        import time as _time
+        from ..items.TrapLink import TRAP_LINK_SEND
+        from ..items.Items import aomItemData, Trap as _Trap
+        by_type = {it.type.trap_type: it.item_name.removeprefix("Trap: ")
+                   for it in aomItemData if isinstance(it.type, _Trap)}
+        source = self.player_names.get(self.slot) or self.auth or "Age of Mythology"
+        msgs = []
+        for trap_type in trap_types:
+            name = TRAP_LINK_SEND.get(by_type.get(trap_type, ""))
+            if not name:
+                continue
+            stamp = _time.time()
+            self._trap_link_sent.add(stamp)
+            msgs.append({"cmd": "Bounce", "tags": ["TrapLink"],
+                         "data": {"time": stamp, "source": source, "trap_name": name}})
+        if msgs:
+            Utils.async_start(self.send_msgs(msgs))
+
+    def on_deathlink(self, data: dict) -> None:
+        super().on_deathlink(data)
+        if self.game_ctx.death_link_on:
+            logger.info("Death Link: if you're in a mission, a random god power strikes you now.")
+            on_death_link_received(self.game_ctx)
 
     async def on_locations_received_batch(self, location_ids: list[int]) -> None:
         """Send a batch of LocationChecks in a single message.
