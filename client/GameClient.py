@@ -709,6 +709,7 @@ class AoMGameContext:
     tc_loss_sends_death_link: bool = True
     death_link_lose_units: int = 0
     death_link_traps: list = field(default_factory=list)
+    trap_link_traps: list = field(default_factory=list)
     death_link_tag: int = -1
     death_link_count: int = 0
     death_link_sent_count: int = 0          # Death Links sent under death_link_tag
@@ -1197,6 +1198,9 @@ def write_aom_state(ctx: AoMGameContext) -> None:
     lines.append(f'    trQuestVarSet("APDLPoolSize", {len(ctx.death_link_traps)});')
     for i, trap_type in enumerate(ctx.death_link_traps):
         lines.append(f'    trQuestVarSet("APDLPool{i}", {int(trap_type)});')
+    lines.append(f'    trQuestVarSet("APTLPoolSize", {len(ctx.trap_link_traps)});')
+    for i, trap_type in enumerate(ctx.trap_link_traps):
+        lines.append(f'    trQuestVarSet("APTLPool{i}", {int(trap_type)});')
     # Spare slots let APLiveApplyItem append items that arrive mid-mission.
     lines.append(f'    trQuestVarSet("APItemsCap", {total + LIVE_ITEM_SPARE});')
     # Tells APLiveApplyItem that this file's unit gates and age tiers handle

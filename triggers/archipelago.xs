@@ -6628,8 +6628,8 @@ void APTrapLinkProbe()
     trSoundPlayFN(sound + ".wav", gAPTLEventId);
 }
 
-// Type 0 = a random trap from the Death Link pool, rerolled when it finds
-// no target.
+// Type 0 = a random trap from the Trap Link pool (the traps Death Link
+// doesn't use), rerolled when it finds no target.
 void APTrapLinkFire(int trapType = 0)
 {
     gAPTrapSource = "Trap Link";
@@ -6637,13 +6637,13 @@ void APTrapLinkFire(int trapType = 0)
     if (trapType > 0) { fired = APTrapExecuteTrap(trapType, false); }
     else
     {
-        int poolSize = trQuestVarGet("APDLPoolSize");
+        int poolSize = trQuestVarGet("APTLPoolSize");
         int tries = 0;
         while (tries < 6)
         {
             if (poolSize <= 0) { break; }
             int pick = xsRandInt(0, poolSize - 1);
-            int poolType = trQuestVarGet("APDLPool" + pick);
+            int poolType = trQuestVarGet("APTLPool" + pick);
             if (APTrapExecuteTrap(poolType, false) == true) { fired = true; break; }
             tries++;
         }

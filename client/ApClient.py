@@ -2376,6 +2376,16 @@ class AoMContext(CommonContext):
         self.game_ctx.tc_loss_sends_death_link = bool(slot_data.get("lose_town_center_sends_death_link", True))
         self.game_ctx.death_link_lose_units = int(slot_data.get("lose_x_units", 0))
         self.game_ctx.death_link_traps = [int(t) for t in slot_data.get("death_link_traps", [])]
+        if "trap_link_traps" in slot_data:
+            self.game_ctx.trap_link_traps = [int(t) for t in slot_data["trap_link_traps"]]
+        else:
+            from .. import _DEATH_LINK_TRAPS
+            from ..items.Items import aomItemData, Trap as _Trap
+            harsh = {it.type.trap_type for it in aomItemData
+                     if isinstance(it.type, _Trap) and it.item_name in _DEATH_LINK_TRAPS}
+            enabled = self.game_ctx.death_link_traps
+            self.game_ctx.death_link_traps = [t for t in enabled if t in harsh]
+            self.game_ctx.trap_link_traps = [t for t in enabled if t not in harsh]
         Utils.async_start(self.update_death_link(self.game_ctx.death_link_on))
         self.game_ctx.trap_link_on = bool(slot_data.get("trap_link", False))
         Utils.async_start(self.update_trap_link(self.game_ctx.trap_link_on))
@@ -2864,19 +2874,17 @@ class AoMContext(CommonContext):
         from ..items.TrapLink import TRAP_LINK_RECEIVE
         from ..items.Items import aomItemData, Trap as _Trap
         aom_trap = TRAP_LINK_RECEIVE.get(name.strip().lower())
+        trap_type = 0
         if aom_trap is None:
-            logger.info(f"Trap Link: {source} sent {name}; Age of Mythology has no trap for it.")
-            return
-        if aom_trap == "Random trap":
-            trap_type = 0
-        else:
+            aom_trap = "Random trap"
+        if aom_trap != "Random trap":
             item = next((it for it in aomItemData if it.item_name == f"Trap: {aom_trap}"), None)
-            if item is None or not isinstance(item.type, _Trap):
-                return
-            trap_type = item.type.trap_type
-            if trap_type not in self.game_ctx.death_link_traps:
-                logger.info(f"Trap Link: {source} sent {name}; {aom_trap} is turned off in this build.")
-                return
+            if item is not None and isinstance(item.type, _Trap):
+                trap_type = item.type.trap_type
+            if (trap_type not in self.game_ctx.death_link_traps
+                    and trap_type not in self.game_ctx.trap_link_traps):
+                aom_trap = "Random trap"
+                trap_type = 0
         logger.info(f"Trap Link: {source} sent {name} -> {aom_trap}. "
                     f"If you're in a mission, it strikes you now.")
         on_trap_link_received(self.game_ctx, trap_type)

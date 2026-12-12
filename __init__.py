@@ -271,6 +271,21 @@ _DISABLED_TRAPS: set = {
     "Trap: Bronze",           # can't cast on allies
 }
 
+# Death Link casts only Heroic / Mythic age powers (techtree.xml), minus
+# Citadel and Smiting Gust, plus Chicken Storm.  Unmapped Trap Links roll
+# from the rest.
+_DEATH_LINK_TRAPS: set = {
+    "Trap: Ancestors", "Trap: Chaos", "Trap: Curse", "Trap: Drought Land",
+    "Trap: Earth Monster", "Trap: Locust Swarm", "Trap: Purge", "Trap: Starfall",
+    "Trap: Tempest", "Trap: Thunder Burst", "Trap: Traitor", "Trap: Fei Beasts",
+    "Trap: Blazing Prairie", "Trap: Corrupted Ground", "Trap: Divine Slash",
+    "Trap: Dragon Typhoon", "Trap: Earthquake", "Trap: Fimbulwinter",
+    "Trap: Great Flood", "Trap: Implode", "Trap: Inferno", "Trap: Lightning Storm",
+    "Trap: Meteor", "Trap: Nidhogg", "Trap: Tartarian Gate", "Trap: Tornado",
+    "Trap: Yinglong's Wrath", "Trap: Volcano",
+    "Trap: Chicken Storm",
+}
+
 
 
 # ---------------------------------------------------------------------------
@@ -3062,6 +3077,13 @@ class aomWorld(World):
             it.type.trap_type for it in Items.aomItemData
             if it.type_data == Items.Trap
             and it.item_name not in _DISABLED_TRAPS
+            and it.item_name in _DEATH_LINK_TRAPS
+        )
+        data["trap_link_traps"] = sorted(
+            it.type.trap_type for it in Items.aomItemData
+            if it.type_data == Items.Trap
+            and it.item_name not in _DISABLED_TRAPS
+            and it.item_name not in _DEATH_LINK_TRAPS
         )
         data["individual_location_logic"] = bool(self.options.individual_location_logic.value)
 
