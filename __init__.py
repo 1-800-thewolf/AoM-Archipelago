@@ -261,6 +261,7 @@ class aomWebWorld(WebWorld):
             TrapLink,
         ]),
     ] if OptionGroup is not None else []
+    tutorials = []
 
 
 _DISABLED_TRAPS: set = {
