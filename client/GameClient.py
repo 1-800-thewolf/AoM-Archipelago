@@ -122,7 +122,7 @@ def aomr_running() -> "bool | None":
         if _is_windows():
             out = subprocess.run(
                 ["tasklist", "/FI", f"IMAGENAME eq {AOMR_EXE_NAME}", "/NH"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if out.returncode != 0:
@@ -637,7 +637,7 @@ class AoMGameContext:
     sent_checks: set[int] = field(default_factory=set)
     client_interface: object = None
     # Slot data cached on connect for state file logic
-    final_mode: int = -1           # 0=beat_x, 1=always_open, 2=atlantis_key
+    final_mode: int = -1           # 0=beat_75_percent_of_missions, 1=always_open, 2=atlantis_key
     x_scenarios_threshold: int = 0  # only used when final_mode == 0
     random_major_gods: bool = False
     god_assignments: dict = None         # scenario_id (int) → major_god int
@@ -977,7 +977,7 @@ def generate_ap_ai_xs(ctx: AoMGameContext, mods_local_dir: Path) -> None:
 def _get_has_atlantis(ctx: AoMGameContext, received_set: set) -> int:
     """
     Returns 9004 if the player should have Atlantis access, 9000 otherwise.
-    In beat_x_scenarios mode, derives access from the Victory locations in
+    In beat_75_percent_of_missions mode, derives access from the Victory locations in
     sent_checks | server_known_checks (the server's set covers victories
     another player's collect emptied) so the game state matches the UI
     without relying on AP event locations.

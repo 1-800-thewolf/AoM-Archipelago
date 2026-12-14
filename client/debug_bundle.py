@@ -354,7 +354,7 @@ def _options_section(ctx):
     snames = _scenario_names()
     cnames = _campaign_names()
     sn = lambda sid: snames.get(sid, str(sid))
-    final_modes = {0: "beat_x_scenarios", 1: "always_open", 2: "atlantis_key"}
+    final_modes = {0: "beat_75_percent_of_missions", 1: "always_open", 2: "atlantis_key"}
     out = {
         "final_mode": final_modes.get(gc.final_mode, gc.final_mode),
         "x_scenarios_threshold": gc.x_scenarios_threshold,
@@ -871,6 +871,7 @@ def _process_section(ctx):
     try:
         out = subprocess.run(
             ["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
         ).stdout
     except Exception as e:
@@ -1051,7 +1052,7 @@ def _render_report(m):
     p("-- options as generated " + "-" * 36)
     p(f"final mode       : {opts.get('final_mode')}"
       + (f" (threshold {opts.get('x_scenarios_threshold')})"
-         if opts.get("final_mode") == "beat_x_scenarios" else ""))
+         if opts.get("final_mode") == "beat_75_percent_of_missions" else ""))
     p(f"random gods      : {opts.get('random_major_gods')}   "
       f"gem shop: {opts.get('gem_shop')} (opens per {opts.get('wins_to_open_shop')} wins)   "
       f"shop E: {opts.get('shop_e_enabled')}")

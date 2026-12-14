@@ -4,7 +4,7 @@
 
 An [Archipelago](https://archipelago.gg) multiworld randomizer for the **Fall of the Trident** campaign in Age of Mythology: Retold.
 
-Current version: **1.4.0**
+Current version: **1.4.1**
 ---
 ## Video Tutorial:
 > https://youtu.be/Tjp0x-ZtOP0
@@ -116,18 +116,9 @@ Launch scenarios through the in-game mod, not the vanilla campaign menu. The Arc
 
 **Troubleshooting if the campaign doesn't appear**
 
-**6. Move the mod to your local folder**
+**6. Close AoM and reconnect**
 
-Only if the campaign doesn't appear under "Custom Campaigns" in step 5, move the mod from your "subscribed" mod folder to your "local" mod folder.
-
-Copy it away from here:
-C:\Users\[YourName]\Games\Age of Mythology Retold\[SteamID]\mods\subscribed
-<img width="485" height="138" alt="image" src="https://github.com/user-attachments/assets/4faf0b81-ada1-4bfb-b34a-705a6c1c21c2" />
-
-
-Paste it here:
-C:\Users\[YourName]\Games\Age of Mythology Retold\[SteamID]\mods\local
- <img width="485" height="138" alt="image" src="https://github.com/user-attachments/assets/a95b0069-ec1b-415c-af4d-dd91e95ed5a0" />
+You don't need to copy the mod anywhere yourself. When you connect with AoM closed, the client copies your subscribed mod into your `mods\local` folder and keeps that copy up to date. The copy shows in the Mods menu as "... (AP client copy)". If the campaign still doesn't appear, close AoM, connect the client again and let it start the game.
 
 **Return to step 5**
 
@@ -139,9 +130,8 @@ To generate a multiworld, each player needs a YAML configuration file. Generate 
 
 Key options to consider:
 - `starting_scenarios` — which civilization to begin with (greek is recommended for the first time)
-- `final_scenarios` — what unlocks the last two missions (beat_x_scenarios is recommended)
-- `x_scenarios` — how many missions to beat before the final section opens.
-- `max_scenarios` — the most missions in your seed (32 is always added). Turn on many campaigns and keep this low for a short seed with variety.
+- `final_scenarios` — what unlocks the last two missions (beat_75_percent_of_missions is recommended: beat 75% of your seed's missions, rounded up)
+- `total_missions` — the most missions in your seed (32 is always added). Turn on many campaigns and keep this low for a short seed with variety.
 - `hero_abilities` — include hero special ability items in the pool (recommended: true). The randomizer is much harder with this turned off.
 
 ---

@@ -251,40 +251,27 @@ Age Of Mythology Retold:
   final_scenarios:
     # What unlocks the Final scenario block (scenarios 31-32)?
     #
-    # beat_x_scenarios (recommended):
-    # Beat the chosen number of scenarios (set via x_scenarios below) to receive the Atlantis Key and open the Final section.
+    # beat_75_percent_of_missions (recommended):
+    # Beat 75% of the scenarios in your seed (rounded up, not counting 31 and 32) to open the Final section.
+    # You may beat any combination of scenarios from any activated campaigns.
     #
     # always_open:
     # The Final section is available from the start. This can result in a much shorter experience.
     #
     # atlantis_key:
     # The Atlantis Key is shuffled randomly into the item pool. Finding it anywhere opens the Final section.
-    beat_x_scenarios: 50
+    beat_75_percent_of_missions: 50
     always_open: 0
     atlantis_key: 0
 
-  x_scenarios:
-    # If Final Scenarios (above) is set to beat_x_scenarios, this is how many scenarios must be completed before you receive the Atlantis Key.
+  total_missions:
+    # The most missions your seed can hold, not counting 32. A Place in My Dreams (always in).
     #
-    # You may beat any combination of the 30 non-final scenarios.
-    #
-    # You can define additional values between the minimum and maximum values.
-    # Minimum value is 0
-    # Maximum value is 30
-    7: 50
-    random: 0
-    random-low: 0 # random value weighted towards lower values
-    random-high: 0 # random value weighted towards higher values
-    random-range-0-30: 0 # random value between 0 and 30
-
-  max_scenarios:
-    # The most scenarios your seed can hold, not counting 32. A Place in My Dreams (always in).
-    #
-    # If your enabled campaigns have more scenarios than this, a random selection of them is kept. The rest are removed: unplayable, grayed out, and with no items.
+    # If your enabled campaigns have more missions than this, a random selection of them is kept. The rest are removed: unplayable, grayed out, and with no items.
     # The selection changes every seed, so you can turn on many campaigns and still play a short seed with variety.
     # At least one scenario you can play from the start is always kept. 31. Welcome Back can be removed; 32 never is.
     #
-    # Set to 47 to keep every scenario in your enabled campaigns.
+    # Set to 47 to keep every mission in your enabled campaigns.
     #
     # You can define additional values between the minimum and maximum values.
     # Minimum value is 1

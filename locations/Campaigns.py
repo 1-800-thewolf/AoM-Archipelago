@@ -19,7 +19,7 @@
 #
 # IMPORTANT: FOTT_FINAL is special — it is never gated by a Campaign item.
 # Access is controlled by the FinalScenarios YAML option (always_open /
-# atlantis_key / beat_x_scenarios).  See Items.py FinalUnlock.
+# atlantis_key / beat_75_percent_of_missions).  See Items.py FinalUnlock.
 # =============================================================================
 
 import enum

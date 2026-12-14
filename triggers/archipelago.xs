@@ -360,9 +360,9 @@ const int cNORSE_CARRY_FOOD              = 5006;
 const int cNORSE_CARRY_WOOD              = 5007;
 const int cNORSE_CARRY_GOLD              = 5008;
 const int cVILLAGER_DISCOUNT             = 5009;  // generic: -5 food cost for all villager types
-const int cCHIRON_SWIMMING_LESSONS       = 5010;  // Chiron gains Amphibious movement
-const int cFAVOR_ON_HUMAN_KILL           = 5011;  // killing enemy HumanSoldier units grants favor
-const int cFAVOR_ON_MYTH_KILL            = 5012;  // killing enemy MythUnit units grants favor
+const int cCHIRON_SWIMMING_LESSONS       = 5041;  // Chiron gains Amphibious movement
+const int cFAVOR_ON_HUMAN_KILL           = 5042;  // killing enemy HumanSoldier units grants favor
+const int cFAVOR_ON_MYTH_KILL            = 5043;  // killing enemy MythUnit units grants favor
 const int cCHINESE_CARRY_FOOD            = 5010;
 const int cCHINESE_CARRY_WOOD            = 5011;
 const int cCHINESE_CARRY_GOLD            = 5012;
@@ -4236,7 +4236,7 @@ void APCheckCampaignLock()
     // Campaign ID 0 means not yet derived â€" don't lock
     if (gAPCampaignId == 0) { return; }
 
-    // Removed from this seed (max_scenarios / exclude_scenario_30): refuse it
+    // Removed from this seed (total_missions / exclude_scenario_30): refuse it
     // whatever the campaign and key state.  APExcluded<id> is set by
     // APInitScenarioKeys in aom_state.xs.
     if (trQuestVarGet("APExcluded" + gAPScenarioId) > 0.5)
@@ -6771,22 +6771,24 @@ int APCountPlayer1Relics()
     return (total);
 }
 
-// Formats a float to at most 2 decimal places, snapping to the nearest 0.25
-// step.  Used for trickle amounts in the relic notification chat.  Favor
-// trickles are now 0.1 increments, so format to one decimal place (nearest
-// tenth); whole numbers print without a decimal.
+// Formats a float to at most 2 decimal places (nearest hundredth), dropping
+// trailing zeros: 3 -> "3", 0.3 -> "0.3", 0.25 -> "0.25".  Two places are
+// needed for the 0.25-per-relic Regeneration line.
 string APFormatFloat(float val = 0.0)
 {
     // XS has no cast operators. Extract integer part via subtraction loop.
     int   _i   = 0;
     float _rem = val;
     while (_rem >= 1.0) { _rem = _rem - 1.0; _i = _i + 1; }
-    // Round remainder to nearest tenth via subtraction loop.
-    int _tenths = 0;
-    while (_rem >= 0.05) { _rem = _rem - 0.1; _tenths = _tenths + 1; }
-    if (_tenths >= 10) { _i = _i + 1; _tenths = 0; }
-    if (_tenths == 0) { return ("" + _i); }
-    return ("" + _i + "." + _tenths);
+    int _h = 0;
+    while (_rem >= 0.005) { _rem = _rem - 0.01; _h = _h + 1; }
+    if (_h >= 100) { _i = _i + 1; _h = 0; }
+    if (_h == 0) { return ("" + _i); }
+    int _tens  = _h / 10;
+    int _units = _h - _tens * 10;
+    if (_units == 0) { return ("" + _i + "." + _tens); }
+    if (_tens == 0) { return ("" + _i + ".0" + _units); }
+    return ("" + _i + "." + _h);
 }
 
 // APRelicTrickleEnforce â€" every couple seconds: walk owned relics and apply

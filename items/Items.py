@@ -146,7 +146,7 @@ class TitanAgeUnlock:
 @dataclass
 class FinalUnlock:
     """Atlantis Key — gates the Final section in atlantis_key mode (FinalScenarios
-    option).  Placed in the random pool; in beat_x mode it is omitted entirely."""
+    option).  Placed in the random pool; in beat_75_percent_of_missions mode it is omitted entirely."""
     pass
 
 
@@ -670,6 +670,7 @@ def _res(multiplier: float, favor: bool = False) -> int:
 # Item definitions
 # -----------------------------------------------------------------------
 
+@enum.unique
 class aomItemData(enum.IntEnum):
     """The complete catalog of items the AoMR randomizer can place into the
     item pool.  Each member is an IntEnum value (the AP item id) with three
@@ -930,7 +931,7 @@ class aomItemData(enum.IntEnum):
     # value for additive effects).
     # -----------------------------------------------------------------------
     RELIC_EFFECT_LOS          = 29, "Each Owned Relic Grants Buildings +4 and Units +2 Line of Sight", RelicEffect("los")
-    RELIC_EFFECT_REGEN        = 30, "Each Owned Relic Grants Everything +0.5 Regeneration",        RelicEffect("regen")
+    RELIC_EFFECT_REGEN        = 30, "Each Owned Relic Grants Everything +0.25 Regeneration",       RelicEffect("regen")
     RELIC_EFFECT_SPEED        = 31, "Each Owned Relic Grants All Units +5% Speed",                  RelicEffect("speed")
     RELIC_EFFECT_HP           = 32, "Each Owned Relic Grants Everything +3% Max Hitpoints",         RelicEffect("hp")
     RELIC_EFFECT_POP          = 33, "Each Owned Relic Increases House and Manor Population Capacity by 1", RelicEffect("pop")
@@ -1294,9 +1295,9 @@ class aomItemData(enum.IntEnum):
     # One-shot generic useful effects.  Applied per scenario start by
     # APApplyAllItems in archipelago.xs; the dataclasses carry no fields and
     # are detected purely by item id.
-    CHIRON_SWIMMING_LESSONS = 5010, "Chiron's Swimming Lessons", ChironSwimmingLessons()
-    FAVOR_ON_HUMAN_KILL     = 5011, "Killing Enemy Human Soldiers Grants Favor", FavorOnHumanKill()
-    FAVOR_ON_MYTH_KILL      = 5012, "Killing Enemy Myth Units Grants Favor",     FavorOnMythKill()
+    CHIRON_SWIMMING_LESSONS = 5041, "Chiron's Swimming Lessons", ChironSwimmingLessons()
+    FAVOR_ON_HUMAN_KILL     = 5042, "Killing Enemy Human Soldiers Grants Favor", FavorOnHumanKill()
+    FAVOR_ON_MYTH_KILL      = 5043, "Killing Enemy Myth Units Grants Favor",     FavorOnMythKill()
 
 
 # -----------------------------------------------------------------------

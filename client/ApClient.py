@@ -476,12 +476,118 @@ def _find_ap_mods(user_folder: str) -> list:
     return found
 
 
+MOD_MIRROR_DIR   = "Archipelago Randomizer (AP client copy)"
+MOD_MIRROR_STAMP = "ap_client_copy.json"
+
+
+def _is_mod_mirror(mod: dict) -> bool:
+    return Path(mod["path"]).name.lower() == MOD_MIRROR_DIR.lower()
+
+
+def _mod_tree_signature(folder: Path) -> str:
+    import hashlib
+    h = hashlib.sha1()
+    for root, dirs, files in os.walk(folder):
+        dirs.sort()
+        for name in sorted(files):
+            p = Path(root) / name
+            st = p.stat()
+            h.update(f"{p.relative_to(folder).as_posix()}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _sync_mod_mirror(user_folder: str) -> None:
+    """Players with only the mod.io subscription get a copy of it in
+    mods\\local (MOD_MIRROR_DIR), registered in myth-mod-status.json one
+    priority ahead of it, so in-mission item notices and campaign-screen
+    labels work for them too.  The copy follows its source: refreshed when the
+    source's files change, enabled exactly when the source is.  Measured
+    in-game: the game loads a local mod another program registers, a lower
+    Priority number wins, and a local folder it finds unregistered is added
+    LAST (behind the subscription).  Runs only while AoM is closed: the game
+    reads the mod list and mod files at launch."""
+    import shutil
+    if any(d.name.lower() != MOD_MIRROR_DIR.lower() for d in _local_ap_mod_dirs(user_folder)):
+        return
+    if aomr_running() is not False:
+        return
+    mods_dir = resolve_ci(user_folder, "mods")
+    status_path = resolve_ci(mods_dir, "myth-mod-status.json")
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    entries = data.get("Mods", [])
+    found = _find_ap_mods(user_folder)
+    by_path = {str(resolve_ci(mods_dir, *str(e.get("Path", "")).replace("\\", "/").strip("/").split("/"))): e
+               for e in entries}
+    sources = sorted((m for m in found if not _is_mod_mirror(m)
+                      and str(m["path"]) in by_path and str(by_path[str(m["path"])].get("Path", "")).lower().startswith("subscribed")),
+                     key=lambda m: (not m["enabled"], m["priority"] if isinstance(m["priority"], int) else 1 << 30))
+    mirror = resolve_ci(mods_dir, "local", MOD_MIRROR_DIR)
+    mirror_entry = by_path.get(str(mirror))
+    if not sources:
+        if mirror_entry is not None and mirror_entry.get("Enabled"):
+            mirror_entry["Enabled"] = False
+            status_path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        return
+    source = Path(sources[0]["path"])
+    source_entry = by_path[str(source)]
+
+    signature = _mod_tree_signature(source)
+    stamp = mirror / MOD_MIRROR_STAMP
+    try:
+        current = json.loads(stamp.read_text(encoding="utf-8")).get("signature")
+    except (OSError, ValueError):
+        current = None
+    if current != signature:
+        staging = mirror.with_name(f"{MOD_MIRROR_DIR}.tmp{os.getpid()}")
+        try:
+            shutil.rmtree(staging, ignore_errors=True)
+            shutil.copytree(source, staging)
+            (staging / MOD_MIRROR_STAMP).write_text(
+                json.dumps({"source": str(source), "signature": signature}), encoding="utf-8")
+            shutil.rmtree(mirror, ignore_errors=True)
+            staging.rename(mirror)
+        except OSError as ex:
+            shutil.rmtree(staging, ignore_errors=True)
+            logger.info(f"Could not copy the Archipelago mod into mods\\local ({ex}); "
+                        f"in-mission item notices stay off this session.")
+            return
+        logger.info(f"Copied the Archipelago mod from {source} to {mirror}.")
+
+    changed = False
+    if mirror_entry is None:
+        mirror_entry = {k: source_entry[k] for k in ("Author", "Description") if k in source_entry}
+        mirror_entry.update({"Title": f"{source_entry.get('Title', 'Archipelago Randomizer')} (AP client copy)",
+                             "Path": f"local\\{MOD_MIRROR_DIR}\\", "WorkshopID": 0,
+                             "LastUpdate": "0", "InstallTime": "0", "Priority": 1 << 30, "Enabled": True})
+        entries.append(mirror_entry)
+        changed = True
+    if mirror_entry.get("Enabled") != bool(source_entry.get("Enabled")):
+        mirror_entry["Enabled"] = bool(source_entry.get("Enabled"))
+        changed = True
+    src_pri = source_entry.get("Priority")
+    if isinstance(src_pri, int) and not (isinstance(mirror_entry.get("Priority"), int)
+                                         and mirror_entry["Priority"] < src_pri):
+        for e in entries:
+            if e is not mirror_entry and isinstance(e.get("Priority"), int) and e["Priority"] >= src_pri:
+                e["Priority"] += 1
+        mirror_entry["Priority"] = src_pri
+        changed = True
+    if changed:
+        try:
+            status_path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        except OSError as ex:
+            logger.info(f"Could not register the client's mod copy in myth-mod-status.json: {ex}")
+
+
 def _local_ap_mod_dirs(user_folder: str) -> list:
     """Root folder of every enabled AP mod under mods\\local: the only copies
     the client writes into (item mailbox sounds, campaign progress names).
-    The local copy also wins over a subscribed one (verified in-game).
     Subscribed (mod.io) copies are skipped: the mod manager may restore or
-    re-verify them."""
+    re-verify them; _sync_mod_mirror gives subscription-only players a local
+    copy instead."""
     try:
         local_root = resolve_ci(user_folder, "mods", "local").resolve()
     except OSError:
@@ -502,7 +608,7 @@ def _local_ap_mod_dirs(user_folder: str) -> list:
 def _mod_version_problems(user_folder: str) -> list:
     """Player-facing warnings for the enabled AP mod(s) in `user_folder`;
     empty when exactly one up-to-date AP mod is enabled."""
-    enabled = [m for m in _find_ap_mods(user_folder) if m["enabled"]]
+    enabled = [m for m in _find_ap_mods(user_folder) if m["enabled"] and not _is_mod_mirror(m)]
     fix = ("In Age of Mythology open Mods, uninstall the Archipelago Randomizer mod, "
            "install it again, then restart the game.")
     if not enabled:
@@ -696,7 +802,7 @@ def _get_atlantis_status(ctx: "AoMContext") -> tuple[str, bool]:
         return ("Atlantis open", True)
 
     if final_mode == 0 and threshold is not None:
-        # beat_x_scenarios mode — no key item; Final section opens on completion count
+        # beat_75_percent_of_missions mode — no key item; Final section opens on completion count
         beaten = _count_beaten_scenarios(ctx)
         if beaten >= threshold:
             return ("Atlantis open", True)
@@ -941,6 +1047,7 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
                 excluded_scenario_numbers=getattr(ctx.game_ctx, "excluded_scenarios", set()),
                 multiworld_scale=float(getattr(ctx.game_ctx, "points_scale", 1.0)),
                 entry_ok_out=entry_ok,
+                wonder_route=bool(getattr(ctx.game_ctx, "wonder_route", False)),
             )
             if getattr(ctx.game_ctx, "individual_location_logic", False):
                 location_in_logic = compute_locations_in_logic(
@@ -1068,7 +1175,7 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
 def _format_progress(ctx: "AoMContext") -> str:
 
     """
-    Returns a human-readable progress string for beat_x_scenarios mode.
+    Returns a human-readable progress string for beat_75_percent_of_missions mode.
     Returns an empty string if the mode is not active.
     """
     threshold = getattr(ctx, "_x_scenarios_threshold", None)
@@ -1094,7 +1201,7 @@ class AoMCommandProcessor(ClientCommandProcessor):
         if progress:
             self.output(progress)
         elif getattr(ctx, "_x_scenarios_threshold", None) is None:
-            self.output("Final section mode: not beat_x_scenarios (no progress tracking)")
+            self.output("Final section mode: not beat_75_percent_of_missions (no progress tracking)")
 
     def _gate_entries(self):
         """Enumerate this slot's scenario-gate items.
@@ -2391,6 +2498,12 @@ class AoMContext(CommonContext):
         Utils.async_start(self.update_trap_link(self.game_ctx.trap_link_on))
         self.game_ctx.points_scale = float(slot_data.get("points_scale", 1.0))
         self.game_ctx.individual_location_logic = bool(slot_data.get("individual_location_logic", False))
+        self.game_ctx.wonder_route = bool(slot_data.get("wonder_route", False))
+        if self.game_ctx.wonder_route:
+            logger.info(
+                "Wonder Route seed: A Place in My Dreams (scenario 32) needs 5 Progressive Wonders. "
+                "With them you can build the Wonder in any age, so the Mythic Age isn't guaranteed this seed."
+            )
         raw_minor = slot_data.get("minor_god_assignments", {})
         self.game_ctx.minor_god_assignments = (
             {int(k): v for k, v in raw_minor.items()} if raw_minor else {}
@@ -2488,6 +2601,7 @@ class AoMContext(CommonContext):
         # Ensure user.cfg has the required lines for AI echo to function
         _ensure_user_cfg(self.game_ctx.user_folder)
         _remove_ap_ai_from_install_dirs()
+        _sync_mod_mirror(self.game_ctx.user_folder)
         for problem in _mod_version_problems(self.game_ctx.user_folder):
             logger.warning(f"Archipelago: {problem}")
         from .GameClient import MAILBOX_SOUND_SUBDIR, write_campaign_status
@@ -2496,8 +2610,9 @@ class AoMContext(CommonContext):
         self.game_ctx.mailbox_written = {}
         if not self.game_ctx.local_mod_dirs:
             logger.info(
-                "In-mission 'new items received' notices and campaign-screen 'not in this seed' labels are off: "
-                "they need the Archipelago mod in your mods\\local folder. Everything else works as usual."
+                "In-mission 'new items received' notices and campaign-screen 'not in this seed' labels are off "
+                "this session: the client copies the Archipelago mod into your mods\\local folder only while "
+                "AoM is closed. Close AoM and reconnect to turn them on. Everything else works as usual."
             )
         self.game_ctx.slot_locations = (set(args.get("missing_locations", []))
                                         | set(args.get("checked_locations", [])))
@@ -2837,7 +2952,7 @@ class AoMContext(CommonContext):
             # Completion locations have local_id=1 (victory=0), so completion_id
             # is always victory_id + 1. This grants the FOTT_N Complete event
             # item in the player's AP state, which is required for:
-            #   - beat_x_scenarios final section completion-count gate
+            #   - beat_75_percent_of_missions final section completion-count gate
             #   - always_open / atlantis_key final section tracking
             completion_id = location_id + 1
             locations_to_send.append(completion_id)

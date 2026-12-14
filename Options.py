@@ -94,8 +94,9 @@ Starting with the Greek block is the easiest."""
 class FinalScenarios(Choice):
     """What unlocks the Final scenario block (scenarios 31-32)?
 
-beat_x_scenarios (recommended):
-Beat the chosen number of scenarios (set via x_scenarios below) to receive the Atlantis Key and open the Final section.
+beat_75_percent_of_missions (recommended):
+Beat 75% of the scenarios in your seed (rounded up, not counting 31 and 32) to open the Final section.
+You may beat any combination of scenarios from any activated campaigns.
 
 always_open:
 The Final section is available from the start. This can result in a much shorter experience.
@@ -104,36 +105,22 @@ atlantis_key:
 The Atlantis Key is shuffled randomly into the item pool. Finding it anywhere opens the Final section."""
     internal_name = "final_scenarios"
     display_name = "Final Scenarios"
-    option_beat_x_scenarios = 0
-    option_always_open      = 1
-    option_atlantis_key     = 2
-    default = option_beat_x_scenarios
+    option_beat_75_percent_of_missions = 0
+    option_always_open                 = 1
+    option_atlantis_key                = 2
+    alias_beat_x_scenarios             = 0
+    default = option_beat_75_percent_of_missions
 
 
-class XScenarios(Range):
-    """If Final Scenarios (above) is set to beat_x_scenarios, this is how many scenarios must be completed before you receive the Atlantis Key.
+class TotalMissions(Range):
+    """The most missions your seed can hold, not counting 32. A Place in My Dreams (always on).
 
-You may beat any combination of scenarios from any activated campaigns.
-(46 requires beats all 30 Fall of the Trident, all 12 New Atlantis, and all 4 Golden Gift scenarios)
-Never more than the scenarios in your seed (see Max Scenarios below), not counting 31 and 32.
-****Updated to 54 max for PoTG"""
-
-    internal_name = "x_scenarios"
-    display_name = "X Scenarios"
-    range_start = 0
-    range_end   = 54
-    default     = 7
-
-
-class MaxScenarios(Range):
-    """The most scenarios your seed can hold, not counting 32. A Place in My Dreams (always on).
-
-If your enabled campaigns have more scenarios than this, a random selection of them is kept.
+If your enabled campaigns have more missions than this, a random selection of them is kept.
 The selection changes every seed, so you can turn on many campaigns and still play a short seed with variety.
 
-Set to 47 to keep every scenario in your enabled campaigns."""
-    internal_name = "max_scenarios"
-    display_name = "Max Scenarios"
+Set to 47 to keep every mission in your enabled campaigns."""
+    internal_name = "total_missions"
+    display_name = "Total Missions"
     range_start = 1
     range_end   = 47
     default     = 10
@@ -150,7 +137,7 @@ class GemShop(Toggle):
     When enabled: beating scenarios earns Gems. Spend them in the shop to receive items or hints.
     Access the Gem Shop the AoM AP Launcher window.
     Shop A is open from the start. More shops open after beating scenarios or spending gems.
-    When max_scenarios is low, there are fewer shops, they have fewer buttons, and open sooner.
+    When total_missions is low, there are fewer shops, they have fewer buttons, and open sooner.
 
     When disabled: victories award items instead of Gems.
     """
@@ -579,8 +566,7 @@ class AomOptions(PerGameCommonOptions):
     max_keys_on_keyrings:               MaxKeysOnKeyrings
     starting_scenarios:                 StartingScenarios
     final_scenarios:                    FinalScenarios
-    x_scenarios:                        XScenarios
-    max_scenarios:                      MaxScenarios
+    total_missions:                     TotalMissions
     random_major_gods:                  Random_Major_Gods
     force_different_god:                ForceDifferentGod
     shuffle_greek_major_gods:           GreekMajorGods
