@@ -430,7 +430,10 @@ def _delete_as_admin(paths: list) -> bool:
 # relying on triggers added in a newer mod release.
 MIN_MOD_VERSION = "1.3"
 # Marker shipped inside the mod (relative to the mod folder) holding its version.
-MOD_VERSION_FILE = ("game", "ap_mod_version.txt")
+# It sits at the mod root: any file AoM does not recognise under game\ marks the
+# whole mod a data mod (SafeForRanked 0), which blocks the Daily Celestial
+# Challenge.  Mods published before the move keep it in game\.
+MOD_VERSION_FILES = (("ap_mod_version.txt",), ("game", "ap_mod_version.txt"))
 
 
 def _version_tuple(text: str) -> tuple:
@@ -440,7 +443,7 @@ def _version_tuple(text: str) -> tuple:
 def _find_ap_mods(user_folder: str) -> list:
     """Every mod in `myth-mod-status.json` that carries the AP scenarios, with
     its version and whether it is new enough.  Version comes from the mod's
-    MOD_VERSION_FILE, else the "Current version: X" line of its mod.io
+    MOD_VERSION_FILES, else the "Current version: X" line of its mod.io
     description (copies published before the marker existed).  Each row:
     title, path, enabled, priority, version ("" if unknown), source, ok
     (True / False / None when the version is unknown)."""
@@ -458,10 +461,14 @@ def _find_ap_mods(user_folder: str) -> list:
                 or "archipelago" in str(mod.get("Title", "")).lower()):
             continue
         version, source = "", "unknown"
-        marker = resolve_ci(folder, *MOD_VERSION_FILE)
-        try:
-            version, source = marker.read_text(encoding="utf-8").strip(), "marker file"
-        except OSError:
+        for marker in MOD_VERSION_FILES:
+            try:
+                version = resolve_ci(folder, *marker).read_text(encoding="utf-8").strip()
+                source = "marker file"
+                break
+            except OSError:
+                pass
+        else:
             m = re.search(r"Current version:\W*(\d+(?:\.\d+)+)", str(mod.get("Description", "")))
             if m:
                 version, source = m.group(1), "mod description"
@@ -496,65 +503,157 @@ def _mod_tree_signature(folder: Path) -> str:
     return h.hexdigest()
 
 
-def _sync_mod_mirror(user_folder: str) -> None:
-    """Players with only the mod.io subscription get a copy of it in
-    mods\\local (MOD_MIRROR_DIR), registered in myth-mod-status.json one
-    priority ahead of it, so in-mission item notices and campaign-screen
-    labels work for them too.  The copy follows its source: refreshed when the
-    source's files change, enabled exactly when the source is.  Measured
-    in-game: the game loads a local mod another program registers, a lower
-    Priority number wins, and a local folder it finds unregistered is added
-    LAST (behind the subscription).  Runs only while AoM is closed: the game
-    reads the mod list and mod files at launch."""
-    import shutil
-    if any(d.name.lower() != MOD_MIRROR_DIR.lower() for d in _local_ap_mod_dirs(user_folder)):
-        return
-    if aomr_running() is not False:
-        return
+def _mod_copy_plan(user_folder: str) -> Optional[dict]:
+    """What _sync_mod_mirror works from: myth-mod-status.json, the subscribed
+    AP mod to copy (enabled first, then the highest ap_mod_version.txt, then
+    the lowest Priority number) and the copy's folder and entry.  None when
+    the mod list can't be read."""
     mods_dir = resolve_ci(user_folder, "mods")
     status_path = resolve_ci(mods_dir, "myth-mod-status.json")
     try:
         data = json.loads(status_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return
+        return None
     entries = data.get("Mods", [])
-    found = _find_ap_mods(user_folder)
     by_path = {str(resolve_ci(mods_dir, *str(e.get("Path", "")).replace("\\", "/").strip("/").split("/"))): e
                for e in entries}
-    sources = sorted((m for m in found if not _is_mod_mirror(m)
-                      and str(m["path"]) in by_path and str(by_path[str(m["path"])].get("Path", "")).lower().startswith("subscribed")),
-                     key=lambda m: (not m["enabled"], m["priority"] if isinstance(m["priority"], int) else 1 << 30))
+    subs = [m for m in _find_ap_mods(user_folder) if not _is_mod_mirror(m)
+            and str(m["path"]) in by_path
+            and str(by_path[str(m["path"])].get("Path", "")).lower().startswith("subscribed")]
+
+    def version(m):
+        try:
+            return _version_tuple(m["version"]) if m["version"] else ()
+        except ValueError:
+            return ()
+    subs.sort(key=lambda m: m["priority"] if isinstance(m["priority"], int) else 1 << 30)
+    subs.sort(key=version, reverse=True)
+    subs.sort(key=lambda m: not m["enabled"])
     mirror = resolve_ci(mods_dir, "local", MOD_MIRROR_DIR)
-    mirror_entry = by_path.get(str(mirror))
-    if not sources:
+    source = subs[0] if subs else None
+    return {"data": data, "entries": entries, "status_path": status_path,
+            "source": source, "source_entry": by_path[str(source["path"])] if source else None,
+            "enabled_subs": [m for m in subs if m["enabled"]],
+            "mirror": mirror, "mirror_entry": by_path.get(str(mirror))}
+
+
+def _mod_copy_stamp(mirror: Path) -> dict:
+    try:
+        return json.loads((mirror / MOD_MIRROR_STAMP).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _mod_copy_stale(user_folder: str) -> bool:
+    """True when the client's registered copy no longer matches the subscribed
+    mod it should mirror (updated, or another subscription now wins)."""
+    plan = _mod_copy_plan(user_folder)
+    if plan is None or plan["source"] is None or plan["mirror_entry"] is None:
+        return False
+    if not plan["source"]["enabled"]:
+        return False
+    stamp = _mod_copy_stamp(plan["mirror"])
+    source = Path(plan["source"]["path"])
+    return stamp.get("source") != str(source) or stamp.get("signature") != _mod_tree_signature(source)
+
+
+def _mod_copy_source_signature(user_folder: str) -> Optional[str]:
+    """Which subscribed AP mod the copy should mirror, and its files."""
+    plan = _mod_copy_plan(user_folder)
+    if plan is None or plan["source"] is None:
+        return None
+    return plan["source"]["path"] + "|" + _mod_tree_signature(Path(plan["source"]["path"]))
+
+
+def _write_mod_status(plan: dict) -> bool:
+    try:
+        plan["status_path"].write_text(json.dumps(plan["data"], ensure_ascii=False, separators=(",", ":")),
+                                       encoding="utf-8")
+        return True
+    except OSError as ex:
+        logger.info(f"Could not update myth-mod-status.json: {ex}")
+        return False
+
+
+def _copy_mod_verified(user_folder: str, source: Path, mirror: Path, version: str) -> Optional[str]:
+    """Copies `source` over `mirror` and returns None, or the reason it failed.
+    The copy is built in the client cache, must hash the same as the source
+    before and after copying, and replaces the old copy by two renames, so a
+    locked file fails cleanly instead of leaving a half-deleted mod behind."""
+    import shutil
+    work = resolve_ci(user_folder, "ap_randomizer_cache") / "mod_copy_work"
+    shutil.rmtree(work, ignore_errors=True)
+    staging = work / "new"
+    old = work / "old"
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        before = _mod_tree_signature(source)
+        shutil.copytree(source, staging)
+        copied = _mod_tree_signature(staging)
+        after = _mod_tree_signature(source)
+        if not (before == copied == after):
+            return "the copy did not match the subscribed mod"
+        (staging / MOD_MIRROR_STAMP).write_text(
+            json.dumps({"source": str(source), "signature": before, "version": version}), encoding="utf-8")
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        if mirror.exists():
+            mirror.rename(old)
+        try:
+            staging.rename(mirror)
+        except OSError:
+            if old.exists() and not mirror.exists():
+                old.rename(mirror)
+            raise
+        return None
+    except OSError as ex:
+        return str(ex)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _sync_mod_mirror(user_folder: str) -> str:
+    """Players with only the mod.io subscription get a copy of it in
+    mods\\local (MOD_MIRROR_DIR), registered in myth-mod-status.json ahead of
+    every enabled AP subscription, so in-mission item notices and campaign-
+    screen labels work for them too.  The copy follows its source: refreshed
+    when the source's files change, enabled exactly when the source is.  A copy
+    that could not be brought up to date is disabled, so the game loads the
+    subscription instead of stale files.  Measured in-game: the game loads a
+    local mod another program registers, a lower Priority number wins, and a
+    local folder it finds unregistered is added LAST (behind the
+    subscription).  Runs only while AoM is closed: the game reads the mod list
+    and mod files at launch.  Returns "copied", "same", "failed" or "skipped"."""
+    if any(d.name.lower() != MOD_MIRROR_DIR.lower() for d in _local_ap_mod_dirs(user_folder)):
+        return "skipped"
+    if aomr_running() is not False:
+        return "skipped"
+    plan = _mod_copy_plan(user_folder)
+    if plan is None:
+        return "skipped"
+    mirror, mirror_entry = plan["mirror"], plan["mirror_entry"]
+    if plan["source"] is None:
         if mirror_entry is not None and mirror_entry.get("Enabled"):
             mirror_entry["Enabled"] = False
-            status_path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        return
-    source = Path(sources[0]["path"])
-    source_entry = by_path[str(source)]
+            _write_mod_status(plan)
+        return "skipped"
+    source = Path(plan["source"]["path"])
+    source_entry = plan["source_entry"]
 
-    signature = _mod_tree_signature(source)
-    stamp = mirror / MOD_MIRROR_STAMP
-    try:
-        current = json.loads(stamp.read_text(encoding="utf-8")).get("signature")
-    except (OSError, ValueError):
-        current = None
-    if current != signature:
-        staging = mirror.with_name(f"{MOD_MIRROR_DIR}.tmp{os.getpid()}")
-        try:
-            shutil.rmtree(staging, ignore_errors=True)
-            shutil.copytree(source, staging)
-            (staging / MOD_MIRROR_STAMP).write_text(
-                json.dumps({"source": str(source), "signature": signature}), encoding="utf-8")
-            shutil.rmtree(mirror, ignore_errors=True)
-            staging.rename(mirror)
-        except OSError as ex:
-            shutil.rmtree(staging, ignore_errors=True)
-            logger.info(f"Could not copy the Archipelago mod into mods\\local ({ex}); "
-                        f"in-mission item notices stay off this session.")
-            return
-        logger.info(f"Copied the Archipelago mod from {source} to {mirror}.")
+    result = "same"
+    stamp = _mod_copy_stamp(mirror)
+    if stamp.get("source") != str(source) or stamp.get("signature") != _mod_tree_signature(source):
+        problem = _copy_mod_verified(user_folder, source, mirror, plan["source"]["version"])
+        if problem is not None:
+            if mirror_entry is not None and mirror_entry.get("Enabled"):
+                mirror_entry["Enabled"] = False
+                _write_mod_status(plan)
+            logger.info(f"Could not update the client's copy of the Archipelago mod ({problem}). AoM uses your "
+                        f"subscribed copy until it works, and items that arrive during a mission take effect only "
+                        f"after you restart that mission. The client tries again the next time AoM is closed.")
+            return "failed"
+        logger.info(f"Copied the Archipelago mod (version {plan['source']['version'] or 'unknown'}) "
+                    f"from {source} to {mirror}.")
+        result = "copied"
 
     changed = False
     if mirror_entry is None:
@@ -562,24 +661,25 @@ def _sync_mod_mirror(user_folder: str) -> None:
         mirror_entry.update({"Title": f"{source_entry.get('Title', 'Archipelago Randomizer')} (AP client copy)",
                              "Path": f"local\\{MOD_MIRROR_DIR}\\", "WorkshopID": 0,
                              "LastUpdate": "0", "InstallTime": "0", "Priority": 1 << 30, "Enabled": True})
-        entries.append(mirror_entry)
+        plan["entries"].append(mirror_entry)
         changed = True
     if mirror_entry.get("Enabled") != bool(source_entry.get("Enabled")):
         mirror_entry["Enabled"] = bool(source_entry.get("Enabled"))
         changed = True
-    src_pri = source_entry.get("Priority")
-    if isinstance(src_pri, int) and not (isinstance(mirror_entry.get("Priority"), int)
-                                         and mirror_entry["Priority"] < src_pri):
-        for e in entries:
-            if e is not mirror_entry and isinstance(e.get("Priority"), int) and e["Priority"] >= src_pri:
-                e["Priority"] += 1
-        mirror_entry["Priority"] = src_pri
-        changed = True
+    pris = [m["priority"] for m in plan["enabled_subs"] if isinstance(m["priority"], int)]
+    if not pris and isinstance(source_entry.get("Priority"), int):
+        pris = [source_entry["Priority"]]
+    if pris:
+        top = min(pris)
+        if not (isinstance(mirror_entry.get("Priority"), int) and mirror_entry["Priority"] < top):
+            for e in plan["entries"]:
+                if e is not mirror_entry and isinstance(e.get("Priority"), int) and e["Priority"] >= top:
+                    e["Priority"] += 1
+            mirror_entry["Priority"] = top
+            changed = True
     if changed:
-        try:
-            status_path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        except OSError as ex:
-            logger.info(f"Could not register the client's mod copy in myth-mod-status.json: {ex}")
+        _write_mod_status(plan)
+    return result
 
 
 def _local_ap_mod_dirs(user_folder: str) -> list:
@@ -605,16 +705,74 @@ def _local_ap_mod_dirs(user_folder: str) -> list:
     return dirs
 
 
+def _mod_copy_pending(user_folder: str) -> bool:
+    """True when items can't reach a running mission only because the client's
+    mods\\local copy is missing: an enabled subscribed AP mod exists and no
+    enabled local one.  _sync_mod_mirror builds the copy while AoM is closed."""
+    if _local_ap_mod_dirs(user_folder):
+        return False
+    try:
+        subscribed = resolve_ci(user_folder, "mods", "subscribed").resolve()
+    except OSError:
+        return False
+    for mod in _find_ap_mods(user_folder):
+        if not mod["enabled"] or _is_mod_mirror(mod):
+            continue
+        try:
+            Path(mod["path"]).resolve().relative_to(subscribed)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _aomr_at_main_menu(user_folder: str) -> bool:
+    """True when the map AoM loaded last is a main-menu background, i.e. the
+    game is in its menus and not in a mission (MythLog.txt logs every load,
+    and leaving a mission loads a background again)."""
+    import re
+    path = resolve_ci(Path(user_folder).parent, "temp", "Logs", "MythLog.txt")
+    try:
+        text = path.read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return False
+    loads = re.findall(r"Loading game file: (\S+)", text)
+    return bool(loads) and loads[-1].lower().startswith("backgrounds")
+
+
+def _close_aomr(force: bool = False) -> bool:
+    """Ask AoM to quit (WM_CLOSE to its window); `force` ends the process.
+    Windows only."""
+    if not _is_windows():
+        return False
+    if force:
+        import subprocess
+        out = subprocess.run(["taskkill", "/F", "/IM", AOMR_EXE_NAME], capture_output=True,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return out.returncode == 0
+    import ctypes
+    hwnd = ctypes.windll.user32.FindWindowW("MythRetold", None)
+    if not hwnd:
+        return False
+    return bool(ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0))
+
+
 def _mod_version_problems(user_folder: str) -> list:
     """Player-facing warnings for the enabled AP mod(s) in `user_folder`;
     empty when exactly one up-to-date AP mod is enabled."""
-    enabled = [m for m in _find_ap_mods(user_folder) if m["enabled"] and not _is_mod_mirror(m)]
+    found = _find_ap_mods(user_folder)
+    enabled = [m for m in found if m["enabled"] and not _is_mod_mirror(m)]
     fix = ("In Age of Mythology open Mods, uninstall the Archipelago Randomizer mod, "
            "install it again, then restart the game.")
     if not enabled:
         return ["No Archipelago Randomizer mod is enabled in Age of Mythology, so no "
                 "scenario can send checks. Install and enable it from the in-game Mods menu."]
     problems = []
+    copy = next((m for m in found if m["enabled"] and _is_mod_mirror(m)), None)
+    if copy is not None and _mod_copy_stale(user_folder):
+        problems.append(f"The client's copy of the Archipelago Randomizer mod (version {copy['version'] or 'unknown'}) "
+                        f"is older than your subscribed mod, and AoM loads the copy. The client updates it the next "
+                        f"time AoM is closed.")
     if len(enabled) > 1:
         problems.append("More than one Archipelago Randomizer mod is enabled: "
                         + ", ".join(f"{m['title']} ({m['version'] or 'unknown version'})" for m in enabled)
@@ -1012,7 +1170,7 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
         #                     every generation-side option in the client.
         _display_checks = ctx.game_ctx.sent_checks | ctx.game_ctx.server_known_checks
         _pool_loc_ids   = ctx.missing_locations | ctx.checked_locations
-        from ..locations.Locations import SCENARIO_TO_LOCATIONS, VICTORY_BONUS_IDS, aomLocationType
+        from ..locations.Locations import SCENARIO_TO_LOCATIONS, VICTORY_BONUS_IDS, CHECK_BONUS_IDS, aomLocationType
         from ..locations.Scenarios import aomScenarioData
         # Only check-worthy location types; COMPLETION locations are never checks.
         _check_types = (aomLocationType.OBJECTIVE, aomLocationType.VICTORY, aomLocationType.RELIC, aomLocationType.OPTIONAL_OBJECTIVE)
@@ -1093,6 +1251,12 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
                     st = "yellow"
                 rows.append((l.location_name, _kind_letter[_kind_order[l.type]], st,
                              loc_hints.get(l.id)))
+                for k, bid in enumerate(CHECK_BONUS_IDS.get(l.id, ()), start=1):
+                    if bid in _pool_loc_ids:
+                        rows.append((f"{l.location_name} (Bonus {k})",
+                                     _kind_letter[_kind_order[l.type]],
+                                     "found" if bid in _display_checks else st,
+                                     loc_hints.get(bid)))
                 if l.type == aomLocationType.VICTORY:
                     for k, bid in enumerate(VICTORY_BONUS_IDS.get(scenario, ()), start=1):
                         if bid in _pool_loc_ids:
@@ -2182,6 +2346,9 @@ class AoMContext(CommonContext):
             client_interface=self,
         )
         self._game_loop_task: Optional[asyncio.Task] = None
+        self._mod_copy_task: Optional[asyncio.Task] = None
+        # monotonic time the player accepted the AoM restart offer; None otherwise.
+        self._aomr_restart_at: Optional[float] = None
         # Bounce times of our own Trap Links, so the server's echo is ignored.
         self._trap_link_sent: set = set()
         # One auto-launch of the game per client session, on first slot connect.
@@ -2446,15 +2613,18 @@ class AoMContext(CommonContext):
                 self.send_msgs([{"cmd": "LocationChecks", "locations": list(unconfirmed)}])
             )
 
-        # Victory Bonus checks ride on their Victory: send any the server still
-        # lacks for a Victory you won.  A Victory emptied by another player's
-        # collect is server-known but not won, so it owes nothing.
-        from ..locations.Locations import VICTORY_LOCATIONS, VICTORY_BONUS_IDS
+        # Victory Bonus and check bonus checks ride on their check: send any the
+        # server still lacks for a check you made.  A check emptied by another
+        # player's collect is server-known but not made, so it owes nothing.
+        from ..locations.Locations import VICTORY_LOCATIONS, VICTORY_BONUS_IDS, CHECK_BONUS_IDS
         _missing = set(args.get("missing_locations", []))
         _won = self.game_ctx.sent_checks
         _owed_bonus = [
             lid for scen, vic in VICTORY_LOCATIONS.items() if vic.id in _won
             for lid in VICTORY_BONUS_IDS.get(scen, ()) if lid in _missing
+        ] + [
+            lid for parent in _won
+            for lid in CHECK_BONUS_IDS.get(parent, ()) if lid in _missing
         ]
         if _owed_bonus:
             asyncio.create_task(
@@ -2604,15 +2774,13 @@ class AoMContext(CommonContext):
         _sync_mod_mirror(self.game_ctx.user_folder)
         for problem in _mod_version_problems(self.game_ctx.user_folder):
             logger.warning(f"Archipelago: {problem}")
-        from .GameClient import MAILBOX_SOUND_SUBDIR, write_campaign_status
-        self.game_ctx.local_mod_dirs = _local_ap_mod_dirs(self.game_ctx.user_folder)
-        self.game_ctx.mailbox_sound_dirs = [resolve_ci(d, *MAILBOX_SOUND_SUBDIR) for d in self.game_ctx.local_mod_dirs]
-        self.game_ctx.mailbox_written = {}
+        from .GameClient import write_campaign_status
+        self._refresh_local_mod_dirs()
         if not self.game_ctx.local_mod_dirs:
             logger.info(
-                "In-mission 'new items received' notices and campaign-screen 'not in this seed' labels are off "
-                "this session: the client copies the Archipelago mod into your mods\\local folder only while "
-                "AoM is closed. Close AoM and reconnect to turn them on. Everything else works as usual."
+                "Until AoM restarts, items that arrive during a mission take effect only after you restart that "
+                "mission, and in-mission 'new items received' notices and campaign-screen 'not in this seed' labels "
+                "are off. The client sets up the Archipelago mod for these the next time AoM is closed."
             )
         self.game_ctx.slot_locations = (set(args.get("missing_locations", []))
                                         | set(args.get("checked_locations", [])))
@@ -2654,6 +2822,8 @@ class AoMContext(CommonContext):
         # session output.
         self.game_ctx.log_start_offset = 0
         self._start_game_loop()
+        if self._mod_copy_task is None or self._mod_copy_task.done():
+            self._mod_copy_task = asyncio.create_task(self._watch_mod_copy(), name="AoMRModCopy")
 
         # Auto-launch the game after the first successful slot connect — the
         # intended play order is connect first, then start AoM so it picks up
@@ -2940,12 +3110,15 @@ class AoMContext(CommonContext):
         asyncio.ensure_future(_do_scout(hint_ids, mission_nums))
 
     async def on_location_received(self, location_id: int) -> None:
-        from ..locations.Locations import aomLocationData, aomLocationType, VICTORY_BONUS_IDS
+        from ..locations.Locations import (aomLocationData, aomLocationType, VICTORY_BONUS_IDS,
+                                           CHECK_BONUS_IDS)
 
         # Look up this location to determine its type
         loc_data = next((l for l in aomLocationData if l.id == location_id), None)
 
+        pool = set(self.missing_locations) | set(self.checked_locations)
         locations_to_send = [location_id]
+        locations_to_send.extend(lid for lid in CHECK_BONUS_IDS.get(location_id, ()) if lid in pool)
 
         if loc_data is not None and loc_data.type == aomLocationType.VICTORY:
             # When a Victory check fires, also send the paired Completion check.
@@ -2956,7 +3129,6 @@ class AoMContext(CommonContext):
             #   - always_open / atlantis_key final section tracking
             completion_id = location_id + 1
             locations_to_send.append(completion_id)
-            pool = set(self.missing_locations) | set(self.checked_locations)
             locations_to_send.extend(lid for lid in VICTORY_BONUS_IDS.get(loc_data.scenario, ())
                                      if lid in pool)
 
@@ -3027,9 +3199,12 @@ class AoMContext(CommonContext):
 
     def on_deathlink(self, data: dict) -> None:
         super().on_deathlink(data)
-        if self.game_ctx.death_link_on:
+        if not self.game_ctx.death_link_on:
+            return
+        if on_death_link_received(self.game_ctx):
             logger.info("Death Link: if you're in a mission, a random god power strikes you now.")
-            on_death_link_received(self.game_ctx)
+        else:
+            logger.info("Death Link received less than a minute after the last one; ignored.")
 
     async def on_locations_received_batch(self, location_ids: list[int]) -> None:
         """Send a batch of LocationChecks in a single message.
@@ -3039,11 +3214,13 @@ class AoMContext(CommonContext):
         avoiding rapid-fire individual LocationChecks messages that have caused
         server disconnects.
         """
-        from ..locations.Locations import aomLocationData, aomLocationType, VICTORY_BONUS_IDS
+        from ..locations.Locations import (aomLocationData, aomLocationType, VICTORY_BONUS_IDS,
+                                           CHECK_BONUS_IDS)
 
         locations_to_send: list[int] = []
         for loc_id in location_ids:
             locations_to_send.append(loc_id)
+            locations_to_send.extend(CHECK_BONUS_IDS.get(loc_id, ()))
             loc_data = next((l for l in aomLocationData if l.id == loc_id), None)
             if loc_data is not None and loc_data.type == aomLocationType.VICTORY:
                 locations_to_send.append(loc_id + 1)
@@ -3076,6 +3253,84 @@ class AoMContext(CommonContext):
                 game_loop(self.game_ctx), name="AoMRGameLoop"
             )
             logger.info("AoMR game loop started.")
+
+    def _refresh_local_mod_dirs(self) -> None:
+        from .GameClient import MAILBOX_SOUND_SUBDIR
+        self.game_ctx.local_mod_dirs = _local_ap_mod_dirs(self.game_ctx.user_folder)
+        self.game_ctx.mailbox_sound_dirs = [resolve_ci(d, *MAILBOX_SOUND_SUBDIR) for d in self.game_ctx.local_mod_dirs]
+        self.game_ctx.mailbox_written = {}
+
+    async def _watch_mod_copy(self) -> None:
+        """Items reach a running mission only through the mods\\local copy, and
+        _sync_mod_mirror can build or refresh it only while AoM is closed.  Runs
+        it each time AoM closes, and once per session, while AoM sits in its
+        menus with the copy missing or older than the subscribed mod, offers to
+        restart AoM so the copy is brought up to date now.  No offer when the
+        subscription changed during this AoM run: the game itself asks the
+        player to close it after a mod install or update."""
+        import time
+        from .GameClient import write_campaign_status
+        loop = asyncio.get_running_loop()
+        user_folder = self.game_ctx.user_folder
+        was_running = None
+        offered = False
+        next_offer_check = 0.0
+        source_at_launch = None
+        while self.game_ctx.running:
+            await asyncio.sleep(5.0)
+            running = await loop.run_in_executor(None, aomr_running)
+            if running is None:
+                continue
+            if running is False:
+                if was_running is not False:
+                    result = await loop.run_in_executor(None, _sync_mod_mirror, user_folder)
+                    self._refresh_local_mod_dirs()
+                    if self.game_ctx.local_mod_dirs:
+                        write_campaign_status(self.game_ctx)
+                    if result == "copied":
+                        logger.info("From AoM's next start, items that arrive during a mission take effect "
+                                    "right away.")
+                    if self._aomr_restart_at is not None:
+                        self._aomr_restart_at = None
+                        if _launch_aomr_via_steam():
+                            logger.info("Launching AoM: Retold via Steam...")
+            elif was_running is not True:
+                source_at_launch = await loop.run_in_executor(None, _mod_copy_source_signature, user_folder)
+            elif self._aomr_restart_at is not None:
+                waited = time.monotonic() - self._aomr_restart_at
+                if waited > 180:
+                    self._aomr_restart_at = None
+                    logger.info("AoM did not close, so it was not restarted. The client updates the Archipelago "
+                                "mod the next time AoM is closed.")
+                elif waited > 60 and await loop.run_in_executor(None, _aomr_at_main_menu, user_folder):
+                    await loop.run_in_executor(None, _close_aomr, True)
+            elif not offered and _is_windows() and time.monotonic() >= next_offer_check:
+                next_offer_check = time.monotonic() + 10
+                pending = await loop.run_in_executor(None, _mod_copy_pending, user_folder)
+                stale = not pending and await loop.run_in_executor(None, _mod_copy_stale, user_folder)
+                if ((pending or stale)
+                        and await loop.run_in_executor(None, _mod_copy_source_signature, user_folder) == source_at_launch
+                        and await loop.run_in_executor(None, _aomr_at_main_menu, user_folder)):
+                    offered = True
+                    self._offer_aomr_restart(updated=stale)
+            was_running = running
+
+    def _offer_aomr_restart(self, updated: bool = False) -> None:
+        if getattr(self, "ui", None) is not None and hasattr(self.ui, "show_aomr_restart_offer"):
+            self.ui.show_aomr_restart_offer(self._restart_aomr, updated)
+        else:
+            logger.info("Quit AoM to the desktop and start it again so items that arrive during a mission take "
+                        "effect right away: the client updates the Archipelago mod while AoM is closed.")
+
+    def _restart_aomr(self) -> None:
+        if not _aomr_at_main_menu(self.game_ctx.user_folder):
+            logger.info("AoM is in a mission now, so it was not restarted. The client updates the Archipelago "
+                        "mod the next time AoM is closed.")
+            return
+        import time
+        self._aomr_restart_at = time.monotonic()
+        _close_aomr()
+        logger.info("Closing AoM: Retold to update the Archipelago mod; the client starts it again once it has closed.")
 
 
 def main(
@@ -3132,6 +3387,8 @@ def main(
         ctx.game_ctx.running = False
         if ctx._game_loop_task and not ctx._game_loop_task.done():
             ctx._game_loop_task.cancel()
+        if ctx._mod_copy_task and not ctx._mod_copy_task.done():
+            ctx._mod_copy_task.cancel()
 
         await ctx.shutdown()
 

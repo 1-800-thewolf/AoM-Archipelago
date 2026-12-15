@@ -147,7 +147,6 @@ extern string gAPShopLabel_D_HINT_1            = "Loading...";
 // Trap queue globals â€" declared before include so aom_state.xs can set them
 extern int   gAPTrapQueueSize   = 0;
 extern int[] gAPTrapQueue       = default;
-extern bool  gAPTrapPending     = false;
 extern float gAPTrapFireTime    = 0.0;
 
 // Relic-trickle running totals â€" per resource, current applied trickle delta.
@@ -2360,7 +2359,8 @@ void APTransformBuildings()
 // -----------------------------------------------------------------------
 // gAPTrapQueue is a list of trap_type ints (1..N matching cAPTrap* in
 // ap_ai_runtime.xs).  Items received from AP push onto the queue; the
-// queue is drained over time by APTrapTimer with a per-trap delay.
+// queue is drained by APTrapTimer: each fire starts a 45-600 s cooldown, and
+// a trap that arrives after the cooldown has run out fires at once.
 //
 // Each fire:
 //   1. APTrapTimer dequeues the next trap and resolves a target via
@@ -2394,9 +2394,93 @@ bool APTrapIsLivestock(int uid = -1)
     return (false);
 }
 
+// Every proto.xml unit flagged NotSelectable or OnlyInEditor whose types a
+// trap query matches (Unit / Building / MythUnit / Hero / ...): editor path
+// blockers, decor, Carnivora arms, god power and myth unit effect areas.  A
+// trap aimed at one lands off-screen, on nothing, or on an invulnerable prop.
+bool APTrapIsHidden(int uid = -1)
+{
+    string pname = kbProtoUnitGetName(kbUnitGetProtoUnitID(uid));
+    if (pname == "ChimeraFireArea")                   { return (true); }
+    if (pname == "ArgusAcidBlobDamage")               { return (true); }
+    if (pname == "LocustSwarm")                       { return (true); }
+    if (pname == "Fenrir")                            { return (true); }
+    if (pname == "CarnivoraArm")                      { return (true); }
+    if (pname == "CarnivoraWaterArm")                 { return (true); }
+    if (pname == "Spider")                            { return (true); }
+    if (pname == "PoseidonStatueStand")               { return (true); }
+    if (pname == "Pyramid")                           { return (true); }
+    if (pname == "WoodenPlatform")                    { return (true); }
+    if (pname == "AtlantisTile")                      { return (true); }
+    if (pname == "Avalanche")                         { return (true); }
+    if (pname == "CaveWall")                          { return (true); }
+    if (pname == "TitanGatePreview")                  { return (true); }
+    if (pname == "Bridge")                            { return (true); }
+    if (pname == "MarketStall")                       { return (true); }
+    if (pname == "TanningRack")                       { return (true); }
+    if (pname == "Brick")                             { return (true); }
+    if (pname == "Milestone")                         { return (true); }
+    if (pname == "DestroyedSmall")                    { return (true); }
+    if (pname == "DestroyedMed")                      { return (true); }
+    if (pname == "DestroyedLarge")                    { return (true); }
+    if (pname == "WaterTilePool")                     { return (true); }
+    if (pname == "WaterTileCanal")                    { return (true); }
+    if (pname == "WaterTileClosed")                   { return (true); }
+    if (pname == "HadesBoulder")                      { return (true); }
+    if (pname == "InvisibleGate")                     { return (true); }
+    if (pname == "InvisibleWall")                     { return (true); }
+    if (pname == "InvisibleTarget")                   { return (true); }
+    if (pname == "PathBlock1")                        { return (true); }
+    if (pname == "PathBlock2")                        { return (true); }
+    if (pname == "PathBlock3")                        { return (true); }
+    if (pname == "ProjectileFireTornado")             { return (true); }
+    if (pname == "TaoTieFireArea")                    { return (true); }
+    if (pname == "QingLongAttackWaterAoE")            { return (true); }
+    if (pname == "Maelstrom")                         { return (true); }
+    if (pname == "SkylanternFireAreaGround")          { return (true); }
+    if (pname == "SkylanternFireAreaWater")           { return (true); }
+    if (pname == "NeZhaTrailFireArea")                { return (true); }
+    if (pname == "QianKunQuan")                       { return (true); }
+    if (pname == "FeiTrail")                          { return (true); }
+    if (pname == "PeachBlossomSpringDeath")           { return (true); }
+    if (pname == "RockInvisible")                     { return (true); }
+    if (pname == "VFXFeiInfection")                   { return (true); }
+    if (pname == "BlazingPrairieFireArea")            { return (true); }
+    if (pname == "YingLongDeluge")                    { return (true); }
+    if (pname == "AsuraFireBallLeft")                 { return (true); }
+    if (pname == "AsuraFireBallRight")                { return (true); }
+    if (pname == "VFXThunderBurst")                   { return (true); }
+    if (pname == "ShinbokuSoul")                      { return (true); }
+    if (pname == "Kodama")                            { return (true); }
+    if (pname == "GreatCaveDoor")                     { return (true); }
+    if (pname == "BloodMasterNeZhaTrailFireArea")     { return (true); }
+    if (pname == "BloodMasterQianKunQuan")            { return (true); }
+    if (pname == "TlacanexquimilliTrail")             { return (true); }
+    if (pname == "Volcano")                           { return (true); }
+    if (pname == "VFXExplosionLarge")                 { return (true); }
+    if (pname == "VFXPillarOfTlalocanStrike")         { return (true); }
+    if (pname == "VFXPurgeArea")                      { return (true); }
+    if (pname == "VFXStarfallArea")                   { return (true); }
+    if (pname == "VFXVolcanoTelegraph")               { return (true); }
+    if (pname == "VFXPortalTezcatlipoca")             { return (true); }
+    if (pname == "VFXSmokeTrapRed")                   { return (true); }
+    if (pname == "VFXMalinalxochitlButterflies")      { return (true); }
+    if (pname == "VFXKaminaCurse")                    { return (true); }
+    if (pname == "VFXKastorCurse")                    { return (true); }
+    if (pname == "VFXPortalSimpleTezcatlipoca")       { return (true); }
+    if (pname == "VFXTezcatlipocaTeleport")           { return (true); }
+    if (pname == "VFXVolcanoCloud")                   { return (true); }
+    if (pname == "VFXVolcanoVapor")                   { return (true); }
+    if (pname == "VFXQuetzalcoatlEndingSpellCast")    { return (true); }
+    if (pname == "VFXQuetzalcoatlEndingSpellReceive") { return (true); }
+    if (pname == "TzompantliTowerTechTree")           { return (true); }
+    return (false);
+}
+
 // APTrapQueryRandom â€" return a random selectable unit id matching protoName
 // for trap targeting.  Used as the unit-target picker for traps like
-// LightningStorm and Bolt that hit a single unit.
+// LightningStorm and Bolt that hit a single unit.  Livestock only when
+// nothing else matches; hidden units never.
 int APTrapQueryRandom(int playerID = 1, string protoName = "default")
 {
     xsSetContextPlayer(playerID);
@@ -2411,22 +2495,25 @@ int APTrapQueryRandom(int playerID = 1, string protoName = "default")
     kbUnitQueryExecute(qid);
     int[] res = kbUnitQueryGetResults(qid);
     kbUnitQueryDestroy(qid);
-    xsSetContextPlayer(12);
     int sz = res.size();
-    if (sz <= 0) { return (-1); }
-    // Pick randomly, retry up to sz times to avoid livestock
-    int attempt = 0;
-    while (attempt < sz)
+    if (sz <= 0) { xsSetContextPlayer(12); return (-1); }
+    int[] pick = new int(sz, -1);
+    int pickCount = 0;
+    int[] herd = new int(sz, -1);
+    int herdCount = 0;
+    int i = 0;
+    for (i = 0; i < sz; i++)
     {
-        int candidate = res[xsRandInt(0, sz - 1)];
-        xsSetContextPlayer(playerID);
-        bool isLive = APTrapIsLivestock(candidate);
-        xsSetContextPlayer(12);
-        if (!isLive) { return (candidate); }
-        attempt++;
+        if (APTrapIsHidden(res[i]) == false)
+        {
+            if (APTrapIsLivestock(res[i]) == true) { herd[herdCount] = res[i]; herdCount++; }
+            else { pick[pickCount] = res[i]; pickCount++; }
+        }
     }
-    // All results are livestock â€" return first one as fallback
-    return (res[0]);
+    xsSetContextPlayer(12);
+    if (pickCount > 0) { return (pick[xsRandInt(0, pickCount - 1)]); }
+    if (herdCount > 0) { return (herd[xsRandInt(0, herdCount - 1)]); }
+    return (-1);
 }
 
 // Query a random alive building for a player (for Pestilence).
@@ -2441,8 +2528,17 @@ int APTrapQueryBuilding(int playerID = 1)
     kbUnitQueryExecute(qid);
     int[] res = kbUnitQueryGetResults(qid);
     kbUnitQueryDestroy(qid);
+    int sz = res.size();
+    if (sz <= 0) { xsSetContextPlayer(12); return (-1); }
+    int[] pick = new int(sz, -1);
+    int pickCount = 0;
+    int i = 0;
+    for (i = 0; i < sz; i++)
+    {
+        if (APTrapIsHidden(res[i]) == false) { pick[pickCount] = res[i]; pickCount++; }
+    }
     xsSetContextPlayer(12);
-    if (res.size() > 0) { return (res[xsRandInt(0, res.size() - 1)]); }
+    if (pickCount > 0) { return (pick[xsRandInt(0, pickCount - 1)]); }
     return (-1);
 }
 
@@ -2476,16 +2572,18 @@ int APTrapQueryDeconBuilding()
     kbUnitQueryExecute(qid);
     int[] res = kbUnitQueryGetResults(qid);
     kbUnitQueryDestroy(qid);
-    xsSetContextPlayer(12);
 
     int sz = res.size();
-    if (sz <= 0) { return (-1); }
+    if (sz <= 0) { xsSetContextPlayer(12); return (-1); }
 
     int[] mils = new int(sz, -1);
     int milCount = 0;
+    int[] any = new int(sz, -1);
+    int anyCount = 0;
     int i = 0;
     while (i < sz)
     {
+        if (APTrapIsHidden(res[i]) == false) { any[anyCount] = res[i]; anyCount++; }
         string pname = kbProtoUnitGetName(kbUnitGetProtoUnitID(res[i]));
         if (pname == "MilitaryAcademy"  || pname == "ArcheryRange"   ||
             pname == "Stable"           || pname == "Fortress"       ||
@@ -2500,10 +2598,12 @@ int APTrapQueryDeconBuilding()
         }
         i++;
     }
+    xsSetContextPlayer(12);
     if (milCount > 0) { return (mils[xsRandInt(0, milCount - 1)]); }
 
     // 4th priority: any P1 building.
-    return (res[xsRandInt(0, sz - 1)]);
+    if (anyCount > 0) { return (any[xsRandInt(0, anyCount - 1)]); }
+    return (-1);
 }
 
 
@@ -2514,30 +2614,10 @@ int APTrapQueryDeconBuilding()
 // Returns -1 if neither pool has alive units (trap then re-queued).
 int APTrapQueryMythOrUnit(int playerID = 1)
 {
-    xsSetContextPlayer(playerID);
-    int qid = kbUnitQueryCreate("APTrapMythQ");
-    kbUnitQuerySetPlayerID(qid, playerID);
-    kbUnitQuerySetUnitType(qid, cUnitTypeMythUnit);
-    kbUnitQuerySetState(qid, cUnitStateAlive);
-    kbUnitQueryExecute(qid);
-    int[] res = kbUnitQueryGetResults(qid);
-    kbUnitQueryDestroy(qid);
-    xsSetContextPlayer(12);
-    if (res.size() > 0) { return (res[xsRandInt(0, res.size() - 1)]); }
-
+    int uid = APTrapQueryRandom(playerID, "MythUnit");
     // No myth units â€" fall back to any human military unit.
-    xsSetContextPlayer(playerID);
-    qid = kbUnitQueryCreate("APTrapHumQ");
-    kbUnitQuerySetPlayerID(qid, playerID);
-    kbUnitQuerySetUnitType(qid, cUnitTypeHumanSoldier);
-    kbUnitQuerySetState(qid, cUnitStateAlive);
-    kbUnitQueryExecute(qid);
-    res = kbUnitQueryGetResults(qid);
-    kbUnitQueryDestroy(qid);
-    xsSetContextPlayer(12);
-    if (res.size() > 0) { return (res[xsRandInt(0, res.size() - 1)]); }
-
-    return (-1);
+    if (uid < 0) { uid = APTrapQueryRandom(playerID, "HumanSoldier"); }
+    return (uid);
 }
 
 // Purge only takes heroes, myth units, ships and upgraded infantry / archer /
@@ -2579,17 +2659,21 @@ int APTrapQueryCorruptedGroundTarget()
     {
         int cand = res[(start + i) % sz];
         vector pos = kbUnitGetPosition(cand);
-        xsSetContextPlayer(2);
-        int nq = kbUnitQueryCreate("APTrapCGNear");
-        kbUnitQuerySetPlayerID(nq, 2);
-        kbUnitQuerySetUnitType(nq, cUnitTypeUnit);
-        kbUnitQuerySetIgnoreKnockedOutUnits(nq, true);
-        kbUnitQuerySetState(nq, cUnitStateAlive);
-        kbUnitQuerySetPosition(nq, pos);
-        kbUnitQuerySetMaximumDistance(nq, 20.0);
-        int nearCount = kbUnitQueryExecute(nq);
-        kbUnitQueryDestroy(nq);
-        xsSetContextPlayer(1);
+        int nearCount = 0;
+        if (APTrapIsHidden(cand) == false)
+        {
+            xsSetContextPlayer(2);
+            int nq = kbUnitQueryCreate("APTrapCGNear");
+            kbUnitQuerySetPlayerID(nq, 2);
+            kbUnitQuerySetUnitType(nq, cUnitTypeUnit);
+            kbUnitQuerySetIgnoreKnockedOutUnits(nq, true);
+            kbUnitQuerySetState(nq, cUnitStateAlive);
+            kbUnitQuerySetPosition(nq, pos);
+            kbUnitQuerySetMaximumDistance(nq, 20.0);
+            nearCount = kbUnitQueryExecute(nq);
+            kbUnitQueryDestroy(nq);
+            xsSetContextPlayer(1);
+        }
         if (nearCount > 0)
         {
             xsSetContextPlayer(12);
@@ -2759,6 +2843,13 @@ bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true)
         // Chaos only lands on military units (in-game: on villagers or buildings
         // the charge stays unspent).
         _uid = APTrapQueryRandom(1, "MilitaryUnit");
+    }
+    else if (trapType == 37)
+    {
+        // Infestation: Large Scorpions deal 10% damage to villagers, so a den
+        // dropped among villagers looks passive.  Aim at military first.
+        _uid = APTrapQueryRandom(1, "MilitaryUnit");
+        if (_uid < 0) { _uid = APTrapQueryRandom(1, "default"); }
     }
     else if (trapType == 39)
     {
@@ -3232,18 +3323,11 @@ void APApplyStartingTechs(int econHas = 0, int milHas = 0, int dockHas = 0, int 
 // -----------------------------------------------------------------------
 
 
-// APTrapScheduleNext â€" schedule the next trap to fire after a per-scenario
-// delay.  Tagging firstInScenario=true uses a longer initial delay so the
-// player has time to set up before the first trap lands.
-void APTrapScheduleNext(bool firstInScenario = false, bool fast = false)
+// APTrapScheduleNext â€" start the 45-600 s trap cooldown.
+// gAPTrapFireTime is the earliest time any trap may fire, so a trap arriving after it has passed fires at once.
+void APTrapScheduleNext()
 {
-    if (gAPTrapQueueSize <= 0) { gAPTrapPending = false; return; }
-    // 45-600 seconds (45s to 10 minutes)
-    float delay = xsRandInt(45, 600);
-    // A trap arriving mid-mission into an empty queue fires at 1/5 delay.
-    if (fast == true) { delay = delay / 5.0; }
-    gAPTrapFireTime = xsGetTime() + delay;
-    gAPTrapPending  = true;
+    gAPTrapFireTime = xsGetTime() + xsRandInt(45, 600);
 }
 
 // APTrapPop â€" pop the head trap off gAPTrapQueue and decrement
@@ -3260,7 +3344,6 @@ void APTrapPop()
         i++;
     }
     gAPTrapQueueSize--;
-    gAPTrapPending = false;
 }
 
 // APTrapPushBack â€" append `trapType` to the queue tail.  Used when a trap
@@ -3989,7 +4072,7 @@ runImmediately
     {
         xsEnableRule("APTrapTimer");
         trQuestVarSet("APTrapActive", 1);
-        APTrapScheduleNext(true);
+        APTrapScheduleNext();
     }
     APRelicCounterInit();
     APInitSentChecks();
@@ -5997,12 +6080,9 @@ int APLiveQueueTrap(int trapType = 0)
 {
     int cap = trQuestVarGet("APTrapQueueCap");
     if (gAPTrapQueueSize >= cap) { return (0); }
-    bool wasEmpty = false;
-    if (gAPTrapQueueSize <= 0) { wasEmpty = true; }
     APTrapPushBack(trapType);
     xsEnableRule("APTrapTimer");
     trQuestVarSet("APTrapActive", 1);
-    if (gAPTrapPending == false) { APTrapScheduleNext(false, wasEmpty); }
     return (1);
 }
 
@@ -7483,19 +7563,18 @@ inactive
 // -----------------------------------------------------------------------
 
 // APTrapTimer â€" fires the next queued trap when the timer elapses.
-// Calls APTrapPop -> APTrapExecuteTrap, then APTrapScheduleNext to set the
-// next fire time.  Self-disables when the queue is empty.
+// Calls APTrapPop -> APTrapScheduleNext (starts the cooldown) ->
+// APTrapExecuteTrap.  Idles while the queue is empty.
 rule APTrapTimer
 highFrequency
 inactive
 {
-    if (gAPTrapPending == false) { return; }
-    if (gAPTrapQueueSize <= 0)  { gAPTrapPending = false; return; }
+    if (gAPTrapQueueSize <= 0) { return; }
     if (xsGetTime() < gAPTrapFireTime) { return; }
 
     int trapType = gAPTrapQueue[0];
     APTrapPop();
-    APTrapScheduleNext(false);
+    APTrapScheduleNext();
     if (APTrapExecuteTrap(trapType))
     {
         gAPTrapsFiredCount++;
@@ -7507,7 +7586,6 @@ inactive
         // again later.  Useful when nothing is built yet (Deconstruction)
         // or there are no military units (Bolt / Traitor).
         APTrapPushBack(trapType);
-        if (gAPTrapPending == false) { APTrapScheduleNext(false); }
     }
 }
 

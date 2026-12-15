@@ -3400,6 +3400,61 @@ class AoMManager(GameManager):
         close_btn.bind(on_release=lambda _b: popup.dismiss())
         popup.open()
 
+    def show_aomr_restart_offer(self, on_restart, updated: bool = False) -> None:
+        """Asks once per session, while AoM is in its menus, to restart it so the
+        client can set up its copy of the Archipelago mod (live items, notices,
+        labels), or bring that copy up to date after a mod update (`updated`)."""
+        from kivy.uix.popup import Popup
+        from kivy.uix.button import Button
+        body = BoxLayout(
+            orientation="vertical",
+            spacing=dp(8), padding=(dp(10), dp(10), dp(10), dp(10)),
+        )
+        if updated:
+            why = ("Your Archipelago Randomizer mod was updated, but AoM still loads the "
+                   "client's older copy of it until AoM restarts.")
+        else:
+            why = ("AoM needs one restart so the client can set up the Archipelago mod.\n\n"
+                   "Until then, items that arrive during a mission take effect only after "
+                   "you restart that mission.")
+        lbl = Label(
+            text=why + "\n\nRestart AoM now? It closes and starts again by itself.",
+            halign="center", valign="middle", font_size=dp(15),
+        )
+        lbl.bind(size=lbl.setter("text_size"))
+        body.add_widget(lbl)
+        buttons = BoxLayout(orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(40))
+        yes_btn = Button(text="Restart AoM")
+        no_btn = Button(text="Not now")
+        buttons.add_widget(yes_btn)
+        buttons.add_widget(no_btn)
+        body.add_widget(buttons)
+        popup = Popup(
+            title="Restart Age of Mythology", content=body,
+            size_hint=(None, None), size=(dp(440), dp(280)),
+            auto_dismiss=False,
+        )
+
+        def restart(_b):
+            popup.dismiss()
+            on_restart()
+
+        def later(_b):
+            popup.dismiss()
+            logging.getLogger("Client").info(
+                "The client updates the Archipelago mod the next time AoM is closed.")
+
+        yes_btn.bind(on_release=restart)
+        no_btn.bind(on_release=later)
+        from kivy.clock import Clock
+        from kivy.core.window import Window
+
+        def recenter(*_a):
+            Clock.schedule_once(lambda _dt: setattr(popup, "center", Window.center))
+        Window.bind(on_resize=recenter)
+        popup.bind(on_dismiss=lambda *_a: Window.unbind(on_resize=recenter))
+        popup.open()
+
     def on_start(self) -> None:
         logging.getLogger(__name__).addHandler(LogtoUI(self.log_panels["All"].on_log))
         logger = logging.getLogger("Client")

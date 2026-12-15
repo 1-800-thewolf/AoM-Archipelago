@@ -630,9 +630,13 @@ def _ap_mod_section(ctx):
     gc = _gc(ctx)
     if gc is None or not gc.user_folder:
         return {"note": "no user folder"}
-    from .ApClient import MIN_MOD_VERSION, _find_ap_mods, _mod_version_problems
+    from .ApClient import (MIN_MOD_VERSION, MOD_MIRROR_DIR, _find_ap_mods, _mod_copy_stale, _mod_copy_stamp,
+                           _mod_version_problems)
+    from .GameClient import resolve_ci
     return {"min_version": MIN_MOD_VERSION,
             "mods": _find_ap_mods(gc.user_folder),
+            "client_copy": {"stamp": _mod_copy_stamp(resolve_ci(gc.user_folder, "mods", "local", MOD_MIRROR_DIR)),
+                            "stale": _mod_copy_stale(gc.user_folder)},
             "problems": _mod_version_problems(gc.user_folder)}
 
 
@@ -957,6 +961,10 @@ def _render_report(m):
         for r in mod["mods"]:
             p(f"  {'[enabled] ' if r['enabled'] else '[disabled]'} {r['title']}  "
               f"version {r['version'] or 'unknown'} ({r['source']})  priority {r['priority']}")
+        stamp = (mod.get("client_copy") or {}).get("stamp") or {}
+        if stamp:
+            p(f"  client copy of : {stamp.get('source')}  version {stamp.get('version') or 'unknown'}"
+              f"  {'STALE' if mod['client_copy'].get('stale') else 'up to date'}")
         for problem in mod["problems"]:
             p(f"  ! {problem}")
     elif isinstance(mod, dict):

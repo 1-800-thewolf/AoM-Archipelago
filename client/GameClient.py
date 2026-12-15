@@ -535,8 +535,7 @@ MAILBOX_GAME_CHECK_S = 30.0   # how often game_loop checks whether AoM is still 
 # APDeathLinkSentAtLoad to play the send sound.
 DEATH_LINK_SOUND_MS        = 800
 DEATH_LINK_BACKFILL        = 8
-DEATH_LINK_TC_GRACE_S      = 60.0    # Town Centers lost this soon after a received Death Link don't send one
-DEATH_LINK_SEND_COOLDOWN_S = 120.0
+DEATH_LINK_COOLDOWN_S      = 60.0    # after any Death Link sent or received, none is sent or received
 _DEATH_LINK_RE = re.compile(r"^dl(\d+)_(\d+)\.wav$", re.IGNORECASE)
 _LIVE_DL_RE    = re.compile(r"^ap_out_(\d+)_DL_(START|DEFEAT|TC|UNITS)_(\d+)_\d+_\d+\.trg$", re.IGNORECASE)
 _STATE_DL_RE   = re.compile(r'trQuestVarSet\("APDeathLinkAtLoad", (\d+)\);')
@@ -1804,16 +1803,23 @@ def prune_death_link_mailbox(ctx: AoMGameContext, folder: Path, keep_tag: int = 
             pass
 
 
-def on_death_link_received(ctx: AoMGameContext) -> None:
+def death_link_cooling_down(ctx: AoMGameContext) -> bool:
+    last = max(ctx.death_link_sent_at, ctx.death_link_received_at)
+    return time.monotonic() - last < DEATH_LINK_COOLDOWN_S
+
+
+def on_death_link_received(ctx: AoMGameContext) -> bool:
     """A Death Link arrived: the running mission (if any) fires one random
     hostile god power at once.  A mission loaded later never sees it, since
-    the rewritten aom_state.xs starts it past this count."""
-    if not ctx.death_link_on:
-        return
+    the rewritten aom_state.xs starts it past this count.  One arriving within
+    DEATH_LINK_COOLDOWN_S of the last sent or received is dropped."""
+    if not ctx.death_link_on or death_link_cooling_down(ctx):
+        return False
     ctx.death_link_count = death_link_count(ctx) + 1
     ctx.death_link_received_at = time.monotonic()
     write_death_link_mailbox(ctx)
     write_aom_state(ctx)
+    return True
 
 
 def on_death_link_sent(ctx: AoMGameContext) -> None:
@@ -1911,10 +1917,9 @@ def _scenario_name(scenario: int) -> str:
 
 
 def take_death_link_sends(ctx: AoMGameContext) -> list[str]:
-    """Turn the game's Death Link signals into causes to send.  A Town Center
-    lost within DEATH_LINK_TC_GRACE_S of a received Death Link is that Death
-    Link's doing; nothing is sent within DEATH_LINK_SEND_COOLDOWN_S of the
-    last send; a START of the scenario still in progress is a restart."""
+    """Turn the game's Death Link signals into causes to send.  Nothing is
+    sent within DEATH_LINK_COOLDOWN_S of the last Death Link sent or received;
+    a START of the scenario still in progress is a restart."""
     signals, ctx.death_link_signals = ctx.death_link_signals, []
     if not ctx.death_link_on:
         return []
@@ -1936,17 +1941,14 @@ def take_death_link_sends(ctx: AoMGameContext) -> list[str]:
         elif kind == "TC":
             if not ctx.tc_loss_sends_death_link:
                 continue
-            if now - ctx.death_link_received_at < DEATH_LINK_TC_GRACE_S:
-                logger.info("Death Link: Town Center lost right after a Death Link; not sending one.")
-                continue
             cause = "lost a Town Center in"
         elif kind == "UNITS":
             cause = f"lost {ctx.death_link_lose_units} units in"
         if not cause:
             continue
-        if now - ctx.death_link_sent_at < DEATH_LINK_SEND_COOLDOWN_S:
+        if death_link_cooling_down(ctx):
             logger.info(f"Death Link: {cause.removesuffix(' in')} {_scenario_name(scenario)}, "
-                        f"but one was sent less than 2 minutes ago; not sending another.")
+                        f"but one was sent or received less than a minute ago; not sending another.")
             continue
         ctx.death_link_sent_at = now
         name = ctx.player_names.get(ctx.slot) or ctx.ap_slot or "Someone"

@@ -2289,6 +2289,32 @@ VICTORY_BONUS_ID_TO_SCENARIO: dict[int, aomScenarioData] = {
     _loc_id: _scen for _scen, _ids in VICTORY_BONUS_IDS.items() for _loc_id in _ids
 }
 
+# Check bonus checks: up to CHECK_BONUS_PER_CHECK extra checks a scenario check
+# pays out, created per seed to top small seeds up with items usable on FotT
+# 32 (aomWorld._top_up_fott32).  Bonus k has the check's local id in a mirror
+# id block CHECK_BONUS_CHAPTER_OFFSETS[k] chapters up (no campaign has 13
+# chapters; NA chapters 33-45 hold the shop and key delivery ids).  The client
+# sends a check's bonus ids with it and drops the ones this seed didn't create.
+CHECK_BONUS_CHAPTER_OFFSETS = (20, 45, 58, 71, 84)
+CHECK_BONUS_PER_CHECK = len(CHECK_BONUS_CHAPTER_OFFSETS)
+CHECK_BONUS_IDS: dict[int, list[int]] = {}
+for _loc in aomLocationData:
+    if _loc.type == aomLocationType.COMPLETION or _loc.scenario == aomScenarioData.FOTT_32:
+        continue
+    _local = (_loc.id - BASE_ID) % 100
+    CHECK_BONUS_IDS[_loc.id] = [
+        global_location_id(_loc.scenario.id + _offset, _local)
+        for _offset in CHECK_BONUS_CHAPTER_OFFSETS
+    ]
+    for _k, _loc_id in enumerate(CHECK_BONUS_IDS[_loc.id], start=1):
+        assert _loc_id not in location_id_to_name, f"check bonus id {_loc_id} collides"
+        _name = f"{_loc.global_name()} (Bonus {_k})"
+        location_name_to_id[_name] = _loc_id
+        location_id_to_name[_loc_id] = _name
+CHECK_BONUS_ID_TO_PARENT: dict[int, int] = {
+    _loc_id: _parent for _parent, _ids in CHECK_BONUS_IDS.items() for _loc_id in _ids
+}
+
 # UNUSED: never read outside this module. Kept (commented) — comment claims Rules.py
 # uses it but Rules.py iterates TYPE_TO_LOCATIONS directly.
 # # scenario → its single COMPLETION event.  Used by Rules.py to place locked

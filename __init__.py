@@ -260,6 +260,7 @@ class aomWebWorld(WebWorld):
             TrapLink,
         ]),
     ] if OptionGroup is not None else []
+    tutorials = []
 
 
 _DISABLED_TRAPS: set = {
@@ -636,6 +637,14 @@ _BIG_SEED_SLACK = 0.3
 # first margin, then at each next margin only while still over budget.
 _TRIM_MIN_SHARE = 0.25
 _TRIM_MARGINS = (1.25, 1.10, 1.00)
+# Unit unlocks every civ keeps as progression after the trim, when it has them:
+# (human, myth).  Seeds under _TINY_SEED_MISSIONS missions (32 aside) keep the
+# tiny floor and make every other unit unlock useful.
+_UNIT_FLOOR = (1, 2)
+_TINY_SEED_MISSIONS = 3
+_TINY_SEED_UNIT_FLOOR = (1, 1)
+# Human unlocks the floor takes last: siege, not an army (AbstractSiegeWeapon).
+_SIEGE_UNLOCKS = frozenset({"Can train Cheiroballista", "Can train Fire Archer"})
 # Victory Bonus checks cover any shortfall, and give the start a slot in logic
 # for every gate item plus the spare, up to the max (fill places gate items
 # last).  Scenarios beatable at the start get this many bonus checks per one
@@ -670,6 +679,12 @@ _SCENARIOS_PER_CIV = 4
 # The first this many non-progression items are all useful before useful and
 # filler alternate, so small seeds still get useful items.
 _USEFUL_FIRST = 15
+
+# Small seeds are topped up to this many filler/useful items usable on FotT 32
+# (about what a 10-mission seed holds), on check bonus checks.
+_FOTT32_USABLE_TARGET = 46
+_PROG_WONDER_COPIES = 6
+_FOTT32_STACKABLE = (Items.StartingResourcesLarge, Items.PassiveIncomeLarge, Items.PassiveIncome)
 
 # One seed in this many is a Wonder Route seed: scenario 32 needs 5 Progressive
 # Wonders (made progression) instead of the Mythic Age.
@@ -1245,15 +1260,37 @@ class aomWorld(World):
 
     def _fit_progression(self, progression_pool: list, civ_extras: list, room: int) -> int:
         """Size the progression pool to the seed's `room` (progression-capable
-        checks): trim it toward the budget, top it up to the budget with
-        nice-to-have civ items (the ones left over stay useful), then add
-        Victory Bonus checks for what still doesn't fit.  Returns how many."""
+        checks): trim it toward the budget (trimmed unit unlocks join the
+        nice-to-have civ items), give every civ its unit floor back from
+        those, lowest tier first, top it up to the budget with the rest (the
+        ones left over stay useful; on tiny seeds unit unlocks always do),
+        then add Victory Bonus checks for what still doesn't fit.  Returns
+        how many."""
         budget = int(room / (1 + self.progression_slack))
-        self._trim_progression(progression_pool, budget)
+        civ_extras += self._trim_progression(progression_pool, budget)
+        units = Rules._UNIT_SCORE
+        tiny = len(self._kept_scenarios()) - 1 < _TINY_SEED_MISSIONS
+        floors = _TINY_SEED_UNIT_FLOOR if tiny else _UNIT_FLOOR
         self.random.shuffle(civ_extras)
+        for civ in sorted({units[n][0] for n in civ_extras + [it.name for it in progression_pool]
+                           if n in units}):
+            for is_human, floor in zip((True, False), floors):
+                def kind(n: str) -> bool:
+                    return n in units and units[n][0] == civ and units[n][3] == is_human
+                have = sum(1 for it in progression_pool if kind(it.name))
+                spare_units = sorted(filter(kind, civ_extras),
+                                     key=lambda n: (n in _SIEGE_UNLOCKS, units[n][1]))
+                for n in spare_units[:max(0, floor - have)]:
+                    civ_extras.remove(n)
+                    item = self.create_item(n)
+                    if not item.advancement:
+                        item.classification = ItemClassification.progression_skip_balancing
+                    progression_pool.append(item)
+        topup = [n for n in civ_extras if not (tiny and n in units)]
         spare = max(0, budget - len(progression_pool))
-        progression_pool.extend(self.create_item(n) for n in civ_extras[:spare])
-        del civ_extras[:spare]
+        progression_pool.extend(self.create_item(n) for n in topup[:spare])
+        for n in topup[:spare]:
+            civ_extras.remove(n)
         return self._add_victory_bonus_locations(progression_pool, room)
 
     def _add_victory_bonus_locations(self, progression_pool: list, room: int) -> int:
@@ -1322,20 +1359,21 @@ class aomWorld(World):
                     f"start {sorted(s.global_number for s in targets)}")
         return len(deal)
 
-    def _trim_progression(self, progression_pool: list, budget: int) -> None:
+    def _trim_progression(self, progression_pool: list, budget: int) -> list[str]:
         """Randomly remove progression items so each seed gets a different set:
         at least _TRIM_MIN_SHARE of the removable ones, then more while the
         pool is over `budget`.  A removal stands only if everything the full
         pool holds in logic stays in logic with points gates at the current
         margin; the next of _TRIM_MARGINS is tried only while still over
         budget.  Gate items and Age Unlocks stay; a hero left with no way into
-        a kept scenario loses its other items too."""
+        a kept scenario loses its other items too.  Returns the unit unlocks
+        removed."""
         fixed = (Items.Victory, Items.Campaign, Items.FinalUnlock, Items.ScenarioKey,
                  Items.KeyRing, Items.AgeUnlock)
         removable = [it for it in progression_pool
                      if not isinstance(Items.NAME_TO_ITEM[it.name].type, fixed)]
         if not removable:
-            return
+            return []
         kept = {s.global_number for s in self._kept_scenarios()}
         home = {h for h, scs in Rules._HERO_ROSTER.items()
                 if scs & (kept - {505} if h == "Kastor" else kept)}
@@ -1363,6 +1401,7 @@ class aomWorld(World):
         order = removable[:]
         self.random.shuffle(order)
         removed = 0
+        units: list[str] = []
         for margin in _TRIM_MARGINS:
             for it in order:
                 if len(progression_pool) <= budget and (removed >= minimum or margin != _TRIM_MARGINS[0]):
@@ -1380,9 +1419,11 @@ class aomWorld(World):
                 tally = trial
                 progression_pool[:] = [p for p in progression_pool if not any(p is b for b in batch)]
                 removed += len(batch)
+                units += [b.name for b in batch if b.name in Rules._UNIT_SCORE]
         logger.info(f"AoMR: progression trim removed {removed} of {len(removable)} "
                     f"removable items (minimum {minimum}, budget {budget}, pool now "
-                    f"{len(progression_pool)})")
+                    f"{len(progression_pool)}; {len(units)} unit unlocks made useful)")
+        return units
 
     def _holds_progression(self, loc) -> bool:
         """Whether fill may put a progression item on this check: not a Victory
@@ -2221,6 +2262,143 @@ class aomWorld(World):
         logger.info(f"AoMR: Age Unlocks needed per civ: {kept}; nice-to-have extras: {len(extras)}")
         return extras
 
+    def _fott32_points(self, name: str, civ32: str, heroes: set) -> float | None:
+        """Points `name` scores on FotT 32 (0 for an item that helps there
+        without scoring), or None when it does nothing there."""
+        data = Items.NAME_TO_ITEM.get(name)
+        if data is None:
+            return None
+        t = data.type
+        if isinstance(t, (Items.Victory, Items.Campaign, Items.FinalUnlock, Items.ScenarioKey,
+                          Items.KeyRing, Items.Gem, Items.ProgressiveShopInfo, Items.Trap,
+                          Items.AgeUnlock, Items.TitanAgeUnlock)):
+            return None
+        if name in Rules._UNIT_SCORE:
+            civ, _, pts, _ = Rules._UNIT_SCORE[name]
+            return pts if civ == civ32 else None
+        culture = getattr(t, "culture", None)
+        if culture:
+            return 0.0 if culture == civ32 else None
+        if name in Rules._HERO_SCORE:
+            hero, pts = Rules._HERO_SCORE[name]
+            return pts if hero in heroes else None
+        if isinstance(t, Items.ChironSwimmingLessons):
+            return 0.0 if "Chiron" in heroes else None
+        if name in Rules._JOINS_ITEM_HERO or name in (Rules._DREAMS_ITEM_NAME,
+                                                      Rules._CHIRON_DIDNT_DIE_NAME):
+            return 2.0
+        if isinstance(t, Items.StartingDockTech):
+            return 0.0 if 32 in Rules.DOCK_SCENARIOS else None
+        if isinstance(t, Items.VillagerCarryCapacity):
+            return 0.0 if civ32 in t.unit_name else None
+        if name in Rules._RELIC_EFFECT_NAMES:
+            return 0.2 * Rules._RELIC_COUNT_BY_SCENARIO.get(32, 0)
+        if name == Rules._WONDER_ITEM_NAME:
+            return 1.0
+        return Rules._GENERIC_PTS.get(name, 0.0)
+
+    def _top_up_fott32(self, itempool: list, catalog: set) -> list:
+        """Small seeds: add filler/useful items usable on FotT 32 until the seed
+        holds _FOTT32_USABLE_TARGET of them, each on a new check bonus check
+        (up to Locations.CHECK_BONUS_PER_CHECK per check of a kept scenario
+        but 32), then on Victory Bonus checks.  Unique items not in the seed
+        come first, point items before the rest, then stackable resources.
+        Starting armies stay out (the army-size options cap them).  Never
+        progression, and drawn on its own RNG, so logic and the rest of the
+        seed are as without it.  Returns the items."""
+        self.check_bonus_parents: dict[int, str] = {}
+        rng = random.Random(f"{self.multiworld.seed}:{self.player}:fott32_top_up")
+        civ32 = _civ_of_god_name(self.god_assignments.get(32, _VANILLA_GODS[32]))
+        held = ([it.name for it in itempool] + list(self.shop_e_forced_items.values())
+                + [it.name for it in self.multiworld.precollected_items[self.player]])
+        base_heroes = {h for h, scs in Rules._HERO_ROSTER.items() if 32 in scs}
+
+        def heroes(names: list) -> set:
+            out = set(base_heroes)
+            out.update(h for j, h in Rules._JOINS_ITEM_HERO.items() if j in names)
+            if Rules._CHIRON_DIDNT_DIE_NAME in names:
+                out.add("Chiron")
+            if Rules._DREAMS_ITEM_NAME in names:
+                out |= {"Ajax", "Amanra"}
+            return out
+
+        hero_set = heroes(held)
+        current = sum(
+            1 for it in itempool
+            if not it.advancement and it.classification != ItemClassification.trap
+            and self._fott32_points(it.name, civ32, hero_set) is not None
+        ) + sum(1 for n in self.shop_e_forced_items.values()
+                if self._fott32_points(n, civ32, hero_set) is not None)
+        need = _FOTT32_USABLE_TARGET - current
+        if need <= 0:
+            return []
+
+        enablers = set(Rules._JOINS_ITEM_HERO) | {Rules._DREAMS_ITEM_NAME,
+                                                  Rules._CHIRON_DIDNT_DIE_NAME}
+        techs = [Items.aomItemData.STARTING_ECONOMY_TECH, Items.aomItemData.STARTING_MILITARY_TECH,
+                 Items.aomItemData.STARTING_BUILDINGS_TECH, Items.aomItemData.STARTING_DOCK_TECH]
+        pending = [n for n in sorted(catalog | {t.item_name for t in techs})
+                   if n not in held and n != Rules._WONDER_ITEM_NAME
+                   and (n in enablers
+                        or not isinstance(Items.NAME_TO_ITEM[n].type, Items.StartingArmy))]
+        pending += [Rules._WONDER_ITEM_NAME] * max(
+            0, _PROG_WONDER_COPIES - held.count(Rules._WONDER_ITEM_NAME))
+        rng.shuffle(pending)
+        chosen: list[str] = []
+        while len(chosen) < need:
+            hero_set = heroes(held + chosen)
+            scored = [(p, n) for n in pending
+                      if (p := self._fott32_points(n, civ32, hero_set)) is not None]
+            if not scored:
+                break
+            pick = next((n for p, n in scored if p >= 1), scored[0][1])
+            pending.remove(pick)
+            chosen.append(pick)
+        stack = sorted(n for n in catalog
+                       if isinstance(Items.NAME_TO_ITEM[n].type, _FOTT32_STACKABLE))
+        rng.shuffle(stack)
+        while stack and len(chosen) < need:
+            chosen.append(stack[(len(chosen)) % len(stack)])
+
+        parents = [loc for loc in self._checks() if loc.id in Locations.CHECK_BONUS_IDS]
+        rng.shuffle(parents)
+        spots = [(loc, k) for k in range(Locations.CHECK_BONUS_PER_CHECK) for loc in parents]
+        for loc, k in spots[:len(chosen)]:
+            loc_id = Locations.CHECK_BONUS_IDS[loc.id][k]
+            parent = self.multiworld.get_location(loc.global_name(), self.player)
+            parent.parent_region.locations.append(Location(
+                self.player, Locations.location_id_to_name[loc_id], loc_id, parent.parent_region))
+            self.check_bonus_parents[loc_id] = loc.global_name()
+        overflow = len(chosen) - min(len(chosen), len(spots))
+        kept = sorted((s for s in self._kept_scenarios() if s.global_number != 32),
+                      key=lambda s: Rules._SCENARIO_DATA[s.global_number][1:3])
+        added = 0
+        while added < overflow:
+            open_ = [s for s in kept
+                     if self.victory_bonus_counts.get(s.global_number, 0) < Locations.MAX_VICTORY_BONUS]
+            if not open_:
+                break
+            for scenario in open_[:overflow - added]:
+                i = self.victory_bonus_counts.get(scenario.global_number, 0)
+                loc_id = Locations.VICTORY_BONUS_IDS[scenario][i]
+                region = self.multiworld.get_region(scenario.region_name, self.player)
+                region.locations.append(
+                    Location(self.player, Locations.location_id_to_name[loc_id], loc_id, region))
+                self.victory_bonus_counts[scenario.global_number] = i + 1
+                added += 1
+        chosen = chosen[:len(self.check_bonus_parents) + added]
+
+        items = []
+        for name in chosen:
+            item = self.create_item(name)
+            if item.advancement:
+                item.classification = ItemClassification.useful
+            items.append(item)
+        logger.info(f"AoMR: FotT 32 top-up: {current} usable filler/useful items, added "
+                    f"{len(items)} ({len(self.check_bonus_parents)} check bonus, "
+                    f"{added} Victory Bonus checks)")
+        return items
+
     def create_items(self) -> None:
         """
         Build the item pool.
@@ -2460,6 +2638,10 @@ class aomWorld(World):
                     f"Unhandled classification for {item.item_name}: {classification}"
                 )
 
+        _catalog_names = ({it.name for it in progression_pool}
+                          | {n for names in useful_groups.values() for n in names}
+                          | {n for names in filler_groups.values() for n in names})
+
         # Myth-unit starting-army throttle (largest_starting_myth_unit_army_size).
         # Too many strong starting myth units gives the player a runaway
         # opening army, so each age tier is capped separately.  Surplus items
@@ -2550,7 +2732,6 @@ class aomWorld(World):
         # `Items.ProgressiveWonder` docstring and XS APApplyProgressiveWonder).
         # The catalog entry is already added to `useful_groups` once via the
         # main item loop; bump the count to 6 by appending 5 more copies.
-        _PROG_WONDER_COPIES = 6
         _pw_type = Items.ProgressiveWonder
         _pw_name = Items.aomItemData.PROGRESSIVE_WONDER.item_name
         _existing = useful_groups.get(_pw_type, []).count(_pw_name)
@@ -3065,6 +3246,8 @@ class aomWorld(World):
                 self.create_item(Items.aomItemData.PROGRESSIVE_SHOP_INFO.item_name)
             )
 
+        itempool += self._top_up_fott32(itempool, _catalog_names)
+
         # Split itempool: route a percentage of filler items into
         # self.local_filler_items so pre_fill can place them locally.
         local_pct = self.options.local_filler_frequency.value  # 0-75
@@ -3086,8 +3269,15 @@ class aomWorld(World):
     def set_rules(self) -> None:
         """Archipelago hook — install access/completion rules and forced
         placements (Victory, Gem, Progressive Shop Info).  Delegates to
-        `rules/Rules.py::set_rules`."""
+        `rules/Rules.py::set_rules`.  A check bonus check takes its check's
+        rules."""
         Rules.set_rules(self)
+        for loc_id, parent_name in self.check_bonus_parents.items():
+            parent = self.multiworld.get_location(parent_name, self.player)
+            loc = self.multiworld.get_location(Locations.location_id_to_name[loc_id], self.player)
+            loc.access_rule = parent.access_rule
+            loc.item_rule = parent.item_rule
+            loc.progress_type = parent.progress_type
 
     def pre_fill(self) -> None:
         """Pre-fill phase.  Places locally-staged filler items into this
@@ -3117,13 +3307,19 @@ class aomWorld(World):
             pass
 
         bonus = getattr(self, "victory_bonus_counts", {})
+        check_bonus = Counter(
+            Locations.aomLocationData(Locations.CHECK_BONUS_ID_TO_PARENT[i]).scenario.global_number
+            for i in getattr(self, "check_bonus_parents", {}))
         spoiler_handle.write(
             f"\n\nAge of Mythology Retold — Scenarios in this seed ({slot_label}):\n"
         )
         for s in aomScenarioData:
             if s.campaign in self.disabled_campaigns or s.global_number in self.excluded_scenarios:
                 continue
-            extra = f" (+{bonus[s.global_number]} Victory Bonus)" if bonus.get(s.global_number) else ""
+            extra = "".join(
+                f" (+{counts[s.global_number]} {label})"
+                for counts, label in ((bonus, "Victory Bonus"), (check_bonus, "check bonus"))
+                if counts.get(s.global_number))
             spoiler_handle.write(f"  {s.display_name}{extra}\n")
 
         if int(getattr(self, "max_keys_on_keyrings", 0)) < 2:
