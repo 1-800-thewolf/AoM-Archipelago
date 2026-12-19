@@ -134,6 +134,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import random
@@ -142,6 +143,7 @@ from collections import Counter
 from typing import Any, Mapping
 
 from BaseClasses import Item, ItemClassification, Location
+from Options import OptionError
 try:
     from Options import OptionGroup
 except ImportError:
@@ -163,7 +165,7 @@ from .Options import (Random_Major_Gods, ForceDifferentGod,
     ChineseMajorGods,
     JapaneseMajorGods,
     AztecMajorGods,
-    DisableDemeterFreyr,
+    ShuffleDemeterFreyr,
     # MoreFrequentDLCGods,  # hidden from players; uncomment to re-expose
     NewAtlantis,
     GoldenGift,
@@ -187,7 +189,7 @@ from .Options import (Random_Major_Gods, ForceDifferentGod,
     DeathLink,
     RestartSendsDeathLink,
     LoseTownCenterSendsDeathLink,
-    LoseXUnits,
+    LoseXVillagersSendsDeathLink,
     TrapLink,
 )
 from .items import Items
@@ -242,7 +244,7 @@ class aomWebWorld(WebWorld):
             ChineseMajorGods,
             JapaneseMajorGods,
             AztecMajorGods,
-            DisableDemeterFreyr,
+            ShuffleDemeterFreyr,
             # MoreFrequentDLCGods,  # hidden from players; uncomment to re-expose
         ]),
         OptionGroup("Item Pool", [
@@ -256,7 +258,7 @@ class aomWebWorld(WebWorld):
             DeathLink,
             RestartSendsDeathLink,
             LoseTownCenterSendsDeathLink,
-            LoseXUnits,
+            LoseXVillagersSendsDeathLink,
             TrapLink,
         ]),
     ] if OptionGroup is not None else []
@@ -466,7 +468,7 @@ _AGE_BASE_TECHS: dict[str, dict] = {
 
 _SCENARIO_STARTING_AGE: dict[int, int] = {
     # Fall of the Trident
-    1:1, 2:0, 3:0, 10:0, 11:0, 12:0, 21:1, 22:0, 25:1,
+    1:1, 2:0, 3:0, 10:0, 11:1, 12:0, 21:1, 22:0, 25:1,
     4:1, 8:1, 15:1, 18:1, 23:1, 24:1, 26:1, 27:1, 29:1, 30:1,
     5:2, 6:2, 7:2, 13:2, 14:2, 17:2, 19:2, 20:2, 28:2, 31:2, 32:2,
     9:3, 16:3,
@@ -494,6 +496,7 @@ _VANILLA_MINOR_GOD_TECHS: dict[int, list] = {
     9:  ["cTechClassicalAgeGreek",    "cTechClassicalAgeAthena",
          "cTechHeroicAgeGreek",       "cTechHeroicAgeDionysus",
          "cTechMythicAgeGreek",       "cTechMythicAgeHera"],
+    11: ["cTechClassicalAgeEgyptian", "cTechClassicalAgePtah"],
     13: ["cTechClassicalAgeEgyptian", "cTechClassicalAgeAnubis",
          "cTechHeroicAgeEgyptian",    "cTechHeroicAgeNephthys"],
     14: ["cTechClassicalAgeEgyptian", "cTechClassicalAgeBast",
@@ -606,6 +609,46 @@ def _fill_missing_floor_minor_gods(minor_god_full: dict, god_assignments: dict) 
     return minor_god_full
 
 
+# Random god power pools, index 0..3 = Archaic..Mythic.
+_RANDOM_GP_TIER_POOLS: list[list[str]] = [
+    ["Bolt", "Deconstruction", "LocustSwarm", "GreatHunt", "Shockwave", "GaiaForest",
+     "Creation", "SolarShield", "BloodPact", "Tailwind"],
+    ["Restoration", "Carnivora", "SpiderLair", "Eclipse",
+     "ShiftingSands", "PlagueOfSerpents", "Undermine", "HealingSpring",
+     "AsgardianBastion", "Vanish", "LightningWeapons", "EarthWall",
+     "Swampland", "Goshinboku", "Infestation", "AgaveBloom", "Lullaby"],
+    ["Traitor", "FlamingWeapons", "UnderworldPassage", "Bronze", "Curse",
+     "Ancestors", "WalkingWoods", "Frost", "Chaos", "HesperidesTree",
+     "Tempest", "ForestProtection", "DroughtLand", "VenomBeast",
+     "ThunderBurst", "SmitingGust", "Purge", "EarthMonster", "Starfall"],
+    ["LightningStorm", "Earthquake", "Meteor", "Tornado", "Nidhogg",
+     "Implode", "TartarianGate", "Inferno", "GreatFlood", "YinglongsWrath",
+     "BlazingPrairie", "DivineSlash", "DragonTyphoon", "Volcano",
+     "MonolithOfTlaloc"],
+]
+
+# {scenario_id: {tier_index: {powers never rolled there}}}
+_RANDOM_GP_BANNED: dict[int, dict[int, set[str]]] = {
+    1:  {1: {"Undermine"}},  # FotT 1 Classical
+    11: {1: {"Undermine"}},  # FotT 11 Classical
+    16: {1: {"Undermine"}},  # FotT 16a Classical
+}
+
+
+def _replace_banned_god_powers(assignments: dict, seed: str = "") -> dict:
+    """Rerolls banned random god powers in seeds generated before the ban.
+    Deterministic per seed, so every reconnect writes the same power."""
+    for scenario_id, tiers in _RANDOM_GP_BANNED.items():
+        powers = assignments.get(scenario_id)
+        if not powers:
+            continue
+        for tier, banned in tiers.items():
+            if tier < len(powers) and powers[tier] in banned:
+                pool = [gp for gp in _RANDOM_GP_TIER_POOLS[tier] if gp not in banned]
+                powers[tier] = random.Random(f"{seed}:{scenario_id}:{tier}").choice(pool)
+    return assignments
+
+
 # ---------------------------------------------------------------------------
 # Scenario-key bundling — sphere-1 scenarios (no logical requirements) per
 # campaign. Used to seed the precollected starter bundle so the player
@@ -618,6 +661,16 @@ _SPHERE_ONE_BY_CAMPAIGN: dict[str, list[int]] = {
     "FOTT_FINAL":    [],
     "NEW_ATLANTIS":  [506],
     "GOLDEN_GIFT":   [604],
+}
+
+# Campaigns the starting_scenarios option offers, in option order.  A seed
+# whose chosen one is disabled starts in the first of these still enabled,
+# and in another campaign only when none is.
+_STARTING_CAMPAIGNS: dict[int, Campaigns.aomCampaignData] = {
+    StartingScenarios.option_greek:        Campaigns.aomCampaignData.FOTT_GREEK,
+    StartingScenarios.option_egyptian:     Campaigns.aomCampaignData.FOTT_EGYPTIAN,
+    StartingScenarios.option_norse:        Campaigns.aomCampaignData.FOTT_NORSE,
+    StartingScenarios.option_new_atlantis: Campaigns.aomCampaignData.NEW_ATLANTIS,
 }
 
 # total_missions pick weight for a scenario whose campaign has no pick yet
@@ -643,6 +696,11 @@ _TRIM_MARGINS = (1.25, 1.10, 1.00)
 _UNIT_FLOOR = (1, 2)
 _TINY_SEED_MISSIONS = 3
 _TINY_SEED_UNIT_FLOOR = (1, 1)
+
+# Chance, by mission count (32 aside), that the first mission comes from every
+# start-campaign mission one starting item can open, not only the
+# _SPHERE_ONE_BY_CAMPAIGN openers; _seed_start supplies that item.
+_WIDE_START_CHANCE = {1: 1.0, 2: 1.0, 3: 0.6, 4: 0.25}
 # Human unlocks the floor takes last: siege, not an army (AbstractSiegeWeapon).
 _SIEGE_UNLOCKS = frozenset({"Can train Cheiroballista", "Can train Fire Archer"})
 # Victory Bonus checks cover any shortfall, and give the start a slot in logic
@@ -747,10 +805,11 @@ class aomWorld(World):
     options_dataclass = AomOptions
     options: AomOptions
     topology_present = True
+    ut_can_gen_without_yaml = True
 
     # Bump on every release.  The client logs this at connect so support can
     # verify which apworld build produced a log without asking the player.
-    apworld_version = "1.3.7"
+    apworld_version = "1.4.3"
 
     item_names = set(item.item_name for item in Items.aomItemData)
     location_names = set(location.global_name() for location in Locations.aomLocationData)
@@ -768,20 +827,14 @@ class aomWorld(World):
     def _starting_campaign(self) -> Campaigns.aomCampaignData:
         """Resolve which campaign the player begins with — used by
         `create_items()` to precollect that campaign's section unlock and by
-        Rules.py to gate Final-section access in beat_75_percent_of_missions mode.
+        Rules.py to gate Final-section access in beat_70_percent_of_missions mode.
         Honors `_fallback_start_campaign` if `generate_early()` redirected
         away from a disabled-by-YAML campaign."""
         fallback = getattr(self, "_fallback_start_campaign", None)
         if fallback is not None:
             return fallback
-        value = int(self.options.starting_scenarios.value)
-        mapping = {
-            StartingScenarios.option_greek:        Campaigns.aomCampaignData.FOTT_GREEK,
-            StartingScenarios.option_egyptian:     Campaigns.aomCampaignData.FOTT_EGYPTIAN,
-            StartingScenarios.option_norse:        Campaigns.aomCampaignData.FOTT_NORSE,
-            StartingScenarios.option_new_atlantis: Campaigns.aomCampaignData.NEW_ATLANTIS,
-        }
-        return mapping.get(value, Campaigns.aomCampaignData.FOTT_GREEK)
+        return _STARTING_CAMPAIGNS.get(int(self.options.starting_scenarios.value),
+                                       Campaigns.aomCampaignData.FOTT_GREEK)
 
     def _final_mode(self) -> int:
         """Return the FinalScenarios option value — controls whether the Final
@@ -843,11 +896,12 @@ class aomWorld(World):
         Order matters — the random-driven generators are deterministic with
         respect to `self.random`, and re-ordering would invalidate existing
         seeds for in-progress runs."""
+        self._setup_ut_regen()
         _rmg_on = bool(self.options.random_major_gods.value)
 
         # Own RNG so the roll leaves self.random's stream untouched.
         self.wonder_route = random.Random(
-            f"{self.multiworld.seed}:{self.player}:wonder_route"
+            f"{self.ut_seed}:wonder_route"
         ).randrange(_WONDER_ROUTE_ODDS) == 0
         if self.wonder_route:
             logger.info("AoMR: Wonder Route seed: scenario 32 needs "
@@ -870,7 +924,7 @@ class aomWorld(World):
             )
             # Validation: at least one pantheon must be active
             if len(self.excluded_civs) == 7:
-                raise Exception(
+                raise OptionError(
                     "AoMR Archipelago: All pantheons are disabled. "
                     "Set at least one pantheon to true in your options YAML "
                     "(shuffle_greek_major_gods, shuffle_egyptian_major_gods, "
@@ -883,7 +937,10 @@ class aomWorld(World):
         self._allowed_god_ids: set[int] = set(_ALL_GODS_WITH_ATLANTIS) - {
             g for civ in self.excluded_civs for g in _CIV_GODS.get(civ, set())
         }
+        # Old YAMLs use disable_demeter_freyr; fold it in so the spoiler shows the real setting.
         if bool(self.options.disable_demeter_freyr.value):
+            self.options.shuffle_demeter_freyr.value = 0
+        if not bool(self.options.shuffle_demeter_freyr.value):
             self._allowed_god_ids -= {13, 14}
 
         if _rmg_on:
@@ -923,14 +980,23 @@ class aomWorld(World):
         # if not bool(self.options.pillars_of_the_gods.value):
         #     self.disabled_campaigns.add(aomCampaignData.PILLARS_OF_THE_GODS)
         self.disabled_campaigns.add(aomCampaignData.PILLARS_OF_THE_GODS)
+        if not any(bool(o.value) for o in (
+                self.options.fott_greek_campaign, self.options.fott_egyptian_campaign,
+                self.options.fott_norse_campaign, self.options.new_atlantis_campaign,
+                self.options.golden_gift_campaign)):
+            raise OptionError(
+                "AoMR Archipelago: All campaigns are disabled. Set at least one of "
+                "fott_greek_campaign, fott_egyptian_campaign, fott_norse_campaign, "
+                "new_atlantis_campaign or golden_gift_campaign to true in your options YAML."
+            )
 
         # If the chosen starting campaign is disabled, fall back to the first
-        # enabled FOTT campaign so the player has somewhere to start.
+        # enabled starting campaign, else to any enabled campaign.
         _start = self._starting_campaign()
         if _start in self.disabled_campaigns:
-            for _fallback in (aomCampaignData.FOTT_GREEK,
-                               aomCampaignData.FOTT_EGYPTIAN,
-                               aomCampaignData.FOTT_NORSE):
+            _others = [c for c in aomCampaignData
+                       if c not in _STARTING_CAMPAIGNS.values() and c != aomCampaignData.FOTT_FINAL]
+            for _fallback in [*_STARTING_CAMPAIGNS.values(), *_others]:
                 if _fallback not in self.disabled_campaigns:
                     self._fallback_start_campaign = _fallback
                     break
@@ -995,8 +1061,8 @@ class aomWorld(World):
         self.local_filler_items: list[Item] = []
 
         # Shop generation.  Sized by the seed's gem count, so it runs after the
-        # campaign / scenario exclusions.  Everything before
-        # _generate_shop_assignments is option-only (no RNG draws).
+        # campaign / scenario exclusions.  Everything before _plan_shop_layout
+        # is option-only (no RNG draws).
         # Gems: one per Victory that place_gems locks a Gem onto.
         self.shop_gem_count: int = sum(
             1 for s in _ScenData
@@ -1015,6 +1081,8 @@ class aomWorld(World):
         self.shop_open_tiers: int = len(Locations.PROGRESSIVE_INFO_TIERS)
         if self.shop_small_seed:
             self.shop_open_tiers = min(self.shop_open_tiers, max(1, self.shop_gem_count // 2))
+            if self.shop_gem_count < Locations.SHOP_D_MIN_GEMS:
+                self.shop_open_tiers = min(self.shop_open_tiers, 3)
         self.shop_scale: float = min(1.0, self.shop_gem_count / Locations.SHOP_FULL_SCALE_GEMS)
         self.wins_to_open_shop_eff: int = self._effective_wins_to_open_shop()
 
@@ -1041,7 +1109,8 @@ class aomWorld(World):
             _free_psi = 0
             if self.shop_small_seed:
                 _free_psi = min(3, 1 + (Locations.SMALL_SEED_MAX_GEMS - self.shop_gem_count) // 4)
-            if self.shop_gem_count < len(Locations.PROGRESSIVE_INFO_TIERS) + 1:
+            if (self.shop_gem_count < len(Locations.PROGRESSIVE_INFO_TIERS) + 1
+                    or self.shop_gem_count <= sum(self._shop_item_button_floor().values())):
                 # So few gems that every button should sell items.
                 _free_psi = len(Locations.PROGRESSIVE_INFO_TIERS)
             _free_psi = max(_free_psi, len(Locations.PROGRESSIVE_INFO_TIERS) - self.shop_open_tiers)
@@ -1053,42 +1122,28 @@ class aomWorld(World):
             self.removed_shop_slots.update(f"{t}_HINT_1" for t in removed_psi_tiers)
 
             self.shop_layout = self._plan_shop_layout()
-            self.shop_obelisk_assignments, self.shop_progression_slots, self.shop_filler_only = (
+            self.shop_obelisk_assignments, self.shop_progression_slots = (
                 self._generate_shop_assignments()
-            )
-            # Pre-pick the EXCLUDED shop slots here (rather than lazily in Rules.py)
-            # so create_items can size useful capacity correctly.  EXCLUDED slots
-            # accept only filler/trap, so they shrink the useful-pool ceiling
-            # alongside strict filler-only slots.
-            _all_prog = set()
-            for _ids in self.shop_progression_slots.values():
-                _all_prog.update(_ids)
-            _excludable = [lid for lid in self.shop_active_item_ids if lid not in _all_prog]
-            self.random.shuffle(_excludable)
-            _s = self.shop_scale
-            self.shop_excluded_ids: set[int] = set(
-                _excludable[: self.random.randint(_round_half_up(8 * _s), _round_half_up(11 * _s))]
             )
         else:
             self.shop_obelisk_assignments = {}
             self.shop_progression_slots   = {}
-            self.shop_filler_only         = set()
-            self.shop_excluded_ids: set[int] = set()
 
         # Multiworld-size point-threshold scale: eases per-scenario point gates
         # in large asyncs (where filler point items are spread thin) while
         # preserving the gradient.  Read by Rules.set_scenario_age_and_point_rules
         # and the client's reachability replica (via slot_data).
-        self.points_scale: float = Rules._multiworld_scale_factor(self.multiworld.players)
+        self.points_scale: float = Rules._multiworld_scale_factor(self.ut_players)
         _kept_n = sum(1 for s in self._kept_scenarios() if s.global_number != 32)
         self.progression_slack = (_BIG_SEED_SLACK if _kept_n >= _BIG_SEED_SCENARIOS
                                   else _PROGRESSION_SLACK)
         self.points_scale *= _points_share(_kept_n)
+        self.points_caps: dict[int, float] = {}
 
-        # beat_75_percent_of_missions: the Final section opens after 75% (rounded
-        # up) of the kept non-Final scenarios are beaten.
+        # beat_70_percent_of_missions: the Final section opens after 70% (nearest
+        # whole number, .5 up, at least 1) of the kept non-Final scenarios are beaten.
         self.final_threshold = 0
-        if int(self.options.final_scenarios.value) == FinalScenarios.option_beat_75_percent_of_missions:
+        if int(self.options.final_scenarios.value) == FinalScenarios.option_beat_70_percent_of_missions:
             from .locations.Scenarios import aomScenarioData
             enabled_scenario_count = sum(
                 1 for s in aomScenarioData
@@ -1096,7 +1151,7 @@ class aomWorld(World):
                 and s.campaign != aomCampaignData.FOTT_FINAL
                 and s.global_number not in self.excluded_scenarios
             )
-            self.final_threshold = math.ceil(enabled_scenario_count * 3 / 4)
+            self.final_threshold = max(1, _round_half_up(enabled_scenario_count * 7 / 10))
 
             # Feasibility clamp (coarse pre-pass).  Replay the per-scenario
             # reachability rules with EVERY catalog item held (99 copies each) —
@@ -1116,12 +1171,12 @@ class aomWorld(World):
             # pool to detect.
             from .items import Items as _Items
             _max_state = {name: 99 for name in _Items.item_name_to_id}
-            max_reach = self._max_reachable_nonfinal_scenarios(_max_state)
+            max_reach = max(1, self._max_reachable_nonfinal_scenarios(_max_state))
             if self.final_threshold > max_reach:
                 logger.warning(
                     f"AoMR: only {max_reach} scenarios are completable even "
                     "with every item under this seed's god assignment "
-                    f"(75% threshold={self.final_threshold}). Lowering the "
+                    f"(70% threshold={self.final_threshold}). Lowering the "
                     f"threshold to {max_reach} so the Final section can actually unlock."
                 )
                 self.final_threshold = max_reach
@@ -1167,13 +1222,46 @@ class aomWorld(World):
             and self.shop_gem_count - self.filler_gem_count >= self.shop_ad_cost()
         )
 
+    _UT_SKIP_OPTIONS = frozenset({"item_links", "plando_items"})
+
+    def _setup_ut_regen(self) -> None:
+        """Universal Tracker: a normal generation records an RNG seed, the
+        player count and every option, and reseeds self.random from that seed.
+        A UT re-gen (no YAML needed) restores all three from slot_data, so
+        every scenario pick, god draw, key ring, bonus check and points gate
+        comes out the same as the real seed."""
+        passthrough = getattr(self.multiworld, "re_gen_passthrough", {}).get(self.game)
+        if passthrough and "ut_seed" in passthrough:
+            self.ut_seed = int(passthrough["ut_seed"])
+            self.ut_players = int(passthrough["ut_players"])
+            for name, value in passthrough["ut_options"].items():
+                opt = getattr(self.options, name, None)
+                if opt is None or name in self._UT_SKIP_OPTIONS:
+                    continue
+                if isinstance(opt.value, set):
+                    value = set(value)
+                opt.value = value
+        else:
+            self.ut_seed = self.random.getrandbits(64)
+            self.ut_players = self.multiworld.players
+        self.ut_options = {
+            name: (sorted(opt.value) if isinstance(opt.value, set) else copy.deepcopy(opt.value))
+            for name, opt in vars(self.options).items()
+            if name not in self._UT_SKIP_OPTIONS
+        }
+        self.random.seed(self.ut_seed)
+
+    @staticmethod
+    def interpret_slot_data(slot_data: dict) -> dict:
+        return slot_data
+
     def _estimate_filler_gems(self, victory_gems: int = 0) -> int:
         """10% (min 1) of the pool filler create_items will build.  The shop
         must be sized before the pool exists, so the filler count is
         estimated from the pool's location count: useful + progression items
         take ~60% of a small pool and saturate near 122 slots, and traps
         replace filler at trap_percentage.  The extra Gems can open another
-        small-seed shop (15 more slots), so this repeats until stable."""
+        small-seed shop (15+ more slots), so this repeats until stable."""
         trap_share = self.options.trap_percentage.value / 100
         n = 0
         for _ in range(5):
@@ -1181,6 +1269,8 @@ class aomWorld(World):
             open_tiers = len(Locations.PROGRESSIVE_INFO_TIERS)
             if total <= Locations.SMALL_SEED_MAX_GEMS:
                 open_tiers = min(open_tiers, max(1, total // 2))
+                if total < Locations.SHOP_D_MIN_GEMS:
+                    open_tiers = min(open_tiers, 3)
             pool = len(self._checks()) - 1 - victory_gems + Locations.ITEMS_PER_SHOP * open_tiers
             filler = max(0.4 * pool, pool - 122) * (1 - trap_share)
             new_n = max(1, _round_half_up(filler / 10))
@@ -1188,6 +1278,27 @@ class aomWorld(World):
                 break
             n = new_n
         return n
+
+    def _opens_with_one_item(self, n: int, scale: float) -> bool:
+        """Whether scenario `n`, entered at the start, is beatable with no
+        item or with one logic item, at points scale `scale`."""
+        skip = (Items.Victory, Items.Campaign, Items.FinalUnlock, Items.ScenarioKey,
+                Items.KeyRing, Items.TitanAgeUnlock)
+        from .locations.Scenarios import aomScenarioData
+        others = {s.global_number for s in aomScenarioData} - {n}
+
+        def beatable(counts: dict) -> bool:
+            return Rules.compute_scenarios_in_logic(
+                received_counts=counts, god_assignments=self.god_assignments or {},
+                campaign_unlocked_by_id={c.id: True for c in Campaigns.aomCampaignData},
+                scenario_to_gate_id={}, held_gate_ids=set(), max_keys_on_keyrings=0,
+                trap_percentage=int(self.options.trap_percentage.value),
+                excluded_scenario_numbers=others, multiworld_scale=scale,
+                wonder_route=self.wonder_route).get(n, False)
+
+        return beatable({}) or any(
+            beatable({name: 1}) for name, it in Items.NAME_TO_ITEM.items()
+            if not isinstance(it.type, skip))
 
     def _pick_scenarios(self) -> None:
         """total_missions: keep a random subset of the eligible scenarios
@@ -1210,10 +1321,22 @@ class aomWorld(World):
         start = self._starting_campaign()
         entries = [s for s in eligible
                    if s.global_number in _SPHERE_ONE_BY_CAMPAIGN.get(start.name, [])]
+        wide_start = cap in _WIDE_START_CHANCE and self.random.random() < _WIDE_START_CHANCE[cap]
+        if wide_start:
+            scale = Rules._multiworld_scale_factor(self.ut_players) * _points_share(cap)
+            wide = [s for s in eligible if s.campaign == start
+                    and self._opens_with_one_item(s.global_number, scale)]
+            entries = wide or entries
+        if not entries:
+            _start_entries = {n for c in _STARTING_CAMPAIGNS.values()
+                              for n in _SPHERE_ONE_BY_CAMPAIGN.get(c.name, [])}
+            entries = [s for s in eligible if s.global_number in _start_entries]
         if not entries:
             _all_entries = {n for ids in _SPHERE_ONE_BY_CAMPAIGN.values() for n in ids}
             entries = [s for s in eligible if s.global_number in _all_entries]
         picked = [self.random.choice(entries)] if entries else []
+        if wide_start and picked:
+            self.first_mission = picked[0].global_number
         rest = [s for s in eligible if s not in picked]
         while len(picked) < cap:
             have = {s.campaign for s in picked}
@@ -1267,6 +1390,7 @@ class aomWorld(World):
         then add Victory Bonus checks for what still doesn't fit.  Returns
         how many."""
         budget = int(room / (1 + self.progression_slack))
+        self._seed_start(progression_pool, civ_extras)
         civ_extras += self._trim_progression(progression_pool, budget)
         units = Rules._UNIT_SCORE
         tiny = len(self._kept_scenarios()) - 1 < _TINY_SEED_MISSIONS
@@ -1292,6 +1416,34 @@ class aomWorld(World):
         for n in topup[:spare]:
             civ_extras.remove(n)
         return self._add_victory_bonus_locations(progression_pool, room)
+
+    def _seed_start(self, progression_pool: list, civ_extras: list) -> None:
+        """When no kept scenario is beatable at the start (a Golden Gift start
+        has only GG 4's points gate; a small seed's first mission may need one
+        item), move one progression item, or one nice-to-have civ item, that
+        opens one into the starting inventory, so a solo seed has a check for
+        its first item."""
+        start = Counter(it.name for it in self.multiworld.precollected_items[self.player]
+                        if it.advancement)
+        if self._logic(start, at_start=True)[0]:
+            return
+        fixed = (Items.Victory, Items.Campaign, Items.FinalUnlock, Items.ScenarioKey,
+                 Items.KeyRing, Items.AgeUnlock)
+        names = sorted({it.name for it in progression_pool} | set(civ_extras))
+        names.sort(key=lambda n: isinstance(Items.NAME_TO_ITEM[n].type, fixed))
+        opens = [n for n in names if self._logic(start + Counter({n: 1}), at_start=True)[0]]
+        if not opens:
+            return
+        plain = [n for n in opens if not isinstance(Items.NAME_TO_ITEM[n].type, fixed)]
+        pick = self.random.choice(plain or opens)
+        item = next((it for it in progression_pool if it.name == pick), None)
+        if item is None:
+            civ_extras.remove(pick)
+            item = self.create_item(pick)
+        else:
+            progression_pool.remove(item)
+        self.multiworld.push_precollected(item)
+        logger.info(f"AoMR: nothing beatable at the start; starting with {pick}.")
 
     def _add_victory_bonus_locations(self, progression_pool: list, room: int) -> int:
         """Add Victory Bonus checks so `room` holds the progression pool with
@@ -1574,8 +1726,10 @@ class aomWorld(World):
     def _effective_wins_to_open_shop(self) -> int:
         """Wins between shop openings: SHOP_WINS_PER_TIER on a
         SHOP_FULL_SCALE_WINS-win seed, scaled down on smaller seeds and capped
-        so Shop D (3x) is always reachable in logic.  Under 3 wins that cap
-        can't hold, so every shop opens at once (0)."""
+        so the last open shop is always reachable in logic.  Without
+        gems_as_filler the first Gem comes with the first win, so the gap is
+        at least SHOP_MIN_WINS_NO_FILLER.  Under 3 wins every shop opens at
+        once (0)."""
         n = Locations.SHOP_WINS_PER_TIER
         from .locations.Scenarios import aomScenarioData
         from .locations.Campaigns import aomCampaignData
@@ -1589,17 +1743,33 @@ class aomWorld(World):
             return 0
         if wins < Locations.SHOP_FULL_SCALE_WINS:
             n = min(n, _round_half_up(n * wins / Locations.SHOP_FULL_SCALE_WINS))
-        return max(1, min(n, wins // 3))
+        if not self.options.gems_as_filler.value:
+            n = max(n, Locations.SHOP_MIN_WINS_NO_FILLER)
+        gaps = self.shop_open_tiers - 1
+        return max(1, min(n, wins // gaps)) if gaps else max(1, n)
+
+    def _shop_item_button_floor(self) -> dict[str, int]:
+        """Fewest item buttons each open shop of a small seed may have."""
+        floor = {t: min(2, self.shop_gem_count)
+                 for t, *_ in Locations.SHOP_TIER_CONFIGS[:self.shop_open_tiers]}
+        if self._shop_single_button_last():
+            floor[Locations.SHOP_TIER_CONFIGS[self.shop_open_tiers - 1][0]] = 1
+        return floor
+
+    def _shop_single_button_last(self) -> bool:
+        """Small seeds' last open shop is one button holding the last Gem."""
+        return (self.shop_open_tiers >= 2
+                and self.shop_gem_count <= Locations.SINGLE_BUTTON_LAST_SHOP_MAX_GEMS)
 
     def _plan_shop_layout(self) -> dict[str, tuple[int, int]]:
         """Per-tier (item_buttons, items) for this seed's gem count, adding the
-        matching item / mission-hint slots to removed_shop_slots.  Every open
-        shop holds ITEMS_PER_SHOP items.  Full size from SHOP_FULL_SCALE_GEMS
-        gems up; fewer gems scale item buttons and mission hints down.  Small
-        seeds have no Shop E: they open only
-        shop_open_tiers shops, give each at least 2 buttons, then pad or trim
-        item buttons until the open shops hold exactly one button per gem.
-        Option-only: no RNG draws."""
+        matching item / mission-hint slots to removed_shop_slots.  Full size
+        from SHOP_FULL_SCALE_GEMS gems up; fewer gems scale item buttons and
+        mission hints down.  Small seeds have no Shop E: they open only
+        shop_open_tiers shops, give each its _shop_item_button_floor, then pad
+        or trim until the open shops hold exactly one button per gem.
+        A shop holds ITEMS_PER_SHOP items, or SHOP_STEP_ITEMS more than the
+        fullest earlier shop with no more item buttons than it has."""
         s = self.shop_scale
         hints_on = bool(self.options.hints_in_shop.value)
         tiers = [t for t, *_ in Locations.SHOP_TIER_CONFIGS]
@@ -1610,7 +1780,6 @@ class aomWorld(World):
         for tier, _display, item_obs, hint_obs in Locations.SHOP_TIER_CONFIGS:
             max_btns[tier] = item_obs + Locations.SHOP_EXTRA_ITEM_SLOTS[tier]
             item_btns[tier] = max(1, _round_half_up(item_obs * s)) if tier in open_tiers else 0
-            items[tier] = Locations.ITEMS_PER_SHOP
             keep_hints = _round_half_up((hint_obs - 1) * s) if hints_on and tier in open_tiers else 0
             self.removed_shop_slots.update(
                 f"{tier}_HINT_{h}" for h in range(2 + keep_hints, hint_obs + 1)
@@ -1621,26 +1790,28 @@ class aomWorld(World):
                        if sl.startswith(t + "_HINT_") and sl not in self.removed_shop_slots)
 
         if self.shop_small_seed:
-            least = min(2, self.shop_gem_count)
+            floor = self._shop_item_button_floor()
+            cap = dict(max_btns)
+            if self._shop_single_button_last():
+                cap[open_tiers[-1]] = 1
             for t in open_tiers:
-                item_btns[t] = min(max_btns[t], max(item_btns[t], least - hint_btns(t)))
+                item_btns[t] = min(cap[t], max(item_btns[t], floor[t]))
             short = self.shop_gem_count - sum(hint_btns(t) + item_btns[t] for t in open_tiers)
             while short > 0:
-                room = [t for t in open_tiers if item_btns[t] < max_btns[t]]
+                room = [t for t in open_tiers if item_btns[t] < cap[t]]
                 if not room:
                     break
                 for t in room[:short]:
                     item_btns[t] += 1
                 short -= len(room[:short])
             while short < 0:
-                cut = [t for t in reversed(open_tiers)
-                       if item_btns[t] > 1 and hint_btns(t) + item_btns[t] > least]
+                cut = [t for t in reversed(open_tiers) if item_btns[t] > floor[t]]
                 if cut:
                     for t in cut[:-short]:
                         item_btns[t] -= 1
                     short += len(cut[:-short])
                     continue
-                mission_hints = [sl for t in reversed(open_tiers) if hint_btns(t) + item_btns[t] > least
+                mission_hints = [sl for t in reversed(open_tiers)
                                  for sl in reversed(Locations.SHOP_SLOT_ORDER)
                                  if sl.startswith(t + "_HINT_") and sl != t + "_HINT_1"
                                  and sl not in self.removed_shop_slots]
@@ -1648,8 +1819,14 @@ class aomWorld(World):
                     break
                 self.removed_shop_slots.add(mission_hints[0])
                 short += 1
-        for t in tiers:
-            items[t] = max(items[t], item_btns[t]) if item_btns[t] else 0
+        for i, t in enumerate(tiers):
+            beaten = [items[e] for e in tiers[:i] if item_btns[e] <= item_btns[t]]
+            if not item_btns[t]:
+                items[t] = 0
+            elif beaten:
+                items[t] = max(beaten) + self.random.randint(*Locations.SHOP_STEP_ITEMS)
+            else:
+                items[t] = Locations.ITEMS_PER_SHOP
         self.removed_shop_slots.update(
             f"{t}_ITEM_{i}" for t in tiers for i in range(item_btns[t] + 1, max_btns[t] + 1)
         )
@@ -1659,14 +1836,13 @@ class aomWorld(World):
         """
         Randomly distributes each tier's items (per shop_layout) across its
         item buttons, min 1 each.  At most max_progression_items_in_each_shop
-        progression slots per non-A shop; ~half of remaining slots are
-        filler-only.  Fills shop_active_item_ids.
-        Returns (obelisk_assignments, progression_slots, filler_only_locations).
+        progression slots per non-A shop (15 = every slot).  Fills
+        shop_active_item_ids.
+        Returns (obelisk_assignments, progression_slots).
         """
         from .locations.Locations import SHOP_TIER_CONFIGS, TIER_ITEM_IDS, ITEMS_PER_SHOP
         assignments: dict[str, list[int]] = {}
         progression_slots: dict[str, set[int]] = {}
-        filler_only_locs: set[int] = set()
 
         max_prog = int(self.options.max_progression_items_in_each_shop.value)
         max_prog = max(0, min(ITEMS_PER_SHOP, max_prog))
@@ -1718,17 +1894,8 @@ class aomWorld(World):
             self.random.shuffle(locs)
 
             # Marsh (tier A) never allows progression regardless of the option.
-            n_prog = 0 if tier_name == "A" else min(max_prog, n_items)
+            n_prog = 0 if tier_name == "A" else n_items if max_prog == ITEMS_PER_SHOP else max_prog
             progression_slots[tier_name] = set(locs[:n_prog])
-
-            # Of the remaining slots, randomly pick ~50% to be filler-only
-            # (only `filler` classification allowed).  The other ~50% accept
-            # `useful` items as well as filler/traps, giving the pool more
-            # breathing room when the useful list is large.
-            non_prog = locs[n_prog:]
-            n_filler_only = round(len(non_prog) * 0.5)
-            if n_filler_only > 0:
-                filler_only_locs.update(self.random.sample(non_prog, n_filler_only))
 
             counts = self._random_distribute(n_items, n_btns)
             self.random.shuffle(counts)
@@ -1739,7 +1906,7 @@ class aomWorld(World):
                 assignments[obelisk_id] = locs[ptr:ptr + count]
                 ptr += count
 
-        return assignments, progression_slots, filler_only_locs
+        return assignments, progression_slots
 
     def _random_distribute(self, total: int, bins: int) -> list:
         """Distribute total items across bins, minimum 1 per bin."""
@@ -1912,23 +2079,6 @@ class aomWorld(World):
         """
         from .locations.Scenarios import aomScenarioData
 
-        TIER_POOLS = [
-            ["Bolt", "Deconstruction", "LocustSwarm", "GreatHunt", "Shockwave", "GaiaForest",
-             "Creation", "SolarShield", "BloodPact", "Tailwind"],
-            ["Restoration", "Carnivora", "SpiderLair", "Eclipse",
-            "ShiftingSands", "PlagueOfSerpents", "Undermine", "HealingSpring",
-            "AsgardianBastion", "Vanish", "LightningWeapons", "EarthWall",
-            "Swampland", "Goshinboku", "Infestation", "AgaveBloom", "Lullaby"],
-            ["Traitor", "FlamingWeapons", "UnderworldPassage", "Bronze", "Curse",
-            "Ancestors", "WalkingWoods", "Frost", "Chaos", "HesperidesTree",
-            "Tempest", "ForestProtection", "DroughtLand", "VenomBeast",
-            "ThunderBurst", "SmitingGust", "Purge", "EarthMonster", "Starfall"],
-            ["LightningStorm", "Earthquake", "Meteor", "Tornado", "Nidhogg",
-            "Implode", "TartarianGate", "Inferno", "GreatFlood", "YinglongsWrath",
-            "BlazingPrairie", "DivineSlash", "DragonTyphoon", "Volcano",
-            "MonolithOfTlaloc"],
-        ]
-
         result: dict[int, list[str]] = {}
 
         for scenario in aomScenarioData:
@@ -1938,7 +2088,11 @@ class aomWorld(World):
                 result[scenario_id] = []
                 continue
 
-            result[scenario_id] = [self.random.choice(pool) for pool in TIER_POOLS]
+            banned = _RANDOM_GP_BANNED.get(scenario_id, {})
+            result[scenario_id] = [
+                self.random.choice([gp for gp in pool if gp not in banned.get(tier, ())])
+                for tier, pool in enumerate(_RANDOM_GP_TIER_POOLS)
+            ]
 
         return result
 
@@ -1992,7 +2146,7 @@ class aomWorld(World):
 
         # All active scenario IDs (in active campaigns).  FOTT_FINAL (31 & 32)
         # is excluded: access to the final scenarios is governed solely by the
-        # final_scenarios option (always_open / beat_75_percent_of_missions / atlantis_key), never by
+        # final_scenarios option (always_open / beat_70_percent_of_missions / atlantis_key), never by
         # scenario keys or key rings, regardless of max_keys_on_keyrings.
         from .locations.Campaigns import aomCampaignData as _C_keys
         active_scenarios: list[int] = [
@@ -2019,6 +2173,8 @@ class aomWorld(World):
             sid for sid in _SPHERE_ONE_BY_CAMPAIGN.get(start_campaign.name, [])
             if sid in active_scenarios
         ]
+        if getattr(self, "first_mission", None) in active_scenarios:
+            sphere_ones = [self.first_mission]
         if not sphere_ones:
             for camp_name, ids in _SPHERE_ONE_BY_CAMPAIGN.items():
                 sphere_ones = [sid for sid in ids if sid in active_scenarios]
@@ -2114,6 +2270,7 @@ class aomWorld(World):
             trap_percentage=int(self.options.trap_percentage.value),
             excluded_scenario_numbers=self.excluded_scenarios,
             multiworld_scale=self.points_scale,
+            points_caps=self.points_caps,
         )
         _final_ids = {
             s.global_number for s in aomScenarioData
@@ -2131,22 +2288,57 @@ class aomWorld(World):
         hold, so re-run the reachability sweep with those counts and clamp the
         threshold down to what is genuinely completable.  Runs before set_rules (Final gate) and
         fill_slot_data, so the tightened value propagates to both."""
-        if int(self.options.final_scenarios.value) != FinalScenarios.option_beat_75_percent_of_missions:
+        if int(self.options.final_scenarios.value) != FinalScenarios.option_beat_70_percent_of_missions:
             return
         received_counts: dict = {}
         for it in itempool:
             received_counts[it.name] = received_counts.get(it.name, 0) + 1
         for it in self.multiworld.precollected_items.get(self.player, []):
             received_counts[it.name] = received_counts.get(it.name, 0) + 1
-        max_reach = self._max_reachable_nonfinal_scenarios(received_counts)
+        max_reach = max(1, self._max_reachable_nonfinal_scenarios(received_counts))
         if self.final_threshold > max_reach:
             logger.warning(
                 f"AoMR: with the actual item pool only {max_reach} scenarios are "
-                f"completable under this seed's god assignment (75% threshold="
+                f"completable under this seed's god assignment (70% threshold="
                 f"{self.final_threshold}). Lowering the threshold to {max_reach} "
                 "so the Final section can actually unlock."
             )
             self.final_threshold = max_reach
+
+    def _cap_points_gates(self, counts: Mapping[str, int], margin: float) -> None:
+        """Cap the points gate of each kept scenario that `counts` can't beat
+        only for points: the most points it supplies there, over `margin`.
+        Big seeds raise every gate, but a scenario's civ may draw too few
+        point items to meet it (random gods)."""
+        trap_pct = int(self.options.trap_percentage.value)
+
+        def beatable(caps: Mapping[int, float]) -> dict[int, bool]:
+            return Rules.compute_scenarios_in_logic(
+                received_counts=dict(counts), god_assignments=self.god_assignments or {},
+                campaign_unlocked_by_id={c.id: True for c in Campaigns.aomCampaignData},
+                scenario_to_gate_id={}, held_gate_ids=set(), max_keys_on_keyrings=0,
+                disabled_campaign_ids={c.id for c in self.disabled_campaigns},
+                minor_god_assignments=self.minor_god_assignments,
+                trap_percentage=trap_pct, excluded_scenario_numbers=self.excluded_scenarios,
+                multiworld_scale=self.points_scale, wonder_route=self.wonder_route,
+                points_caps=caps)
+
+        for n, ok in beatable(self.points_caps).items():
+            if ok or not beatable({**self.points_caps, n: 0.0})[n]:
+                continue
+            gate = min(Rules._trap_scaled_points(Rules._SCENARIO_DATA[n][2], trap_pct,
+                                                 self.points_scale),
+                       self.points_caps.get(n, math.inf))
+            lo, hi = 0, int(gate * 2)
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if beatable({**self.points_caps, n: mid / 2})[n]:
+                    lo = mid
+                else:
+                    hi = mid
+            self.points_caps[n] = float(math.floor(lo / 2 / margin))
+            logger.info(f"AoMR: scenario {n} points gate {gate:g} capped to "
+                        f"{self.points_caps[n]:g} (pool supplies {lo / 2:g}).")
 
     def _checks(self) -> list:
         """This seed's scenario checks: every location of a kept scenario but
@@ -2173,8 +2365,6 @@ class aomWorld(World):
         unlocked[Campaigns.aomCampaignData.FOTT_FINAL.id] = (
             not at_start
             or mode == FinalScenarios.option_always_open
-            or (mode == FinalScenarios.option_beat_75_percent_of_missions
-                and self.final_threshold == 0)
             or (mode == FinalScenarios.option_atlantis_key
                 and counts.get(Items.aomItemData.ATLANTIS_KEY.item_name, 0) > 0))
         keys = self.max_keys_on_keyrings
@@ -2183,6 +2373,7 @@ class aomWorld(World):
         held = {g for g in set(gate_of.values()) if counts.get(Items.item_id_to_name[g], 0) > 0}
         gods = self.god_assignments or {}
         trap_pct = int(self.options.trap_percentage.value)
+        caps = {n: c * margin for n, c in self.points_caps.items()}
         entry: dict = {}
         scen = Rules.compute_scenarios_in_logic(
             received_counts=dict(counts), god_assignments=gods,
@@ -2192,10 +2383,11 @@ class aomWorld(World):
             minor_god_assignments=self.minor_god_assignments,
             trap_percentage=trap_pct, excluded_scenario_numbers=self.excluded_scenarios,
             multiworld_scale=self.points_scale * margin, entry_ok_out=entry,
-            wonder_route=self.wonder_route)
+            wonder_route=self.wonder_route, points_caps=caps)
         tagged = Rules.compute_locations_in_logic(
             dict(counts), gods, entry, minor_god_assignments=self.minor_god_assignments,
             trap_percentage=trap_pct, multiworld_scale=self.points_scale * margin,
+            points_caps=caps,
         ) if self.options.individual_location_logic.value else {}
         beatable = frozenset(n for n, ok in scen.items() if ok)
         return beatable, frozenset(
@@ -2283,7 +2475,7 @@ class aomWorld(World):
             hero, pts = Rules._HERO_SCORE[name]
             return pts if hero in heroes else None
         if isinstance(t, Items.ChironSwimmingLessons):
-            return 0.0 if "Chiron" in heroes else None
+            return 0.0 if "Chiron" in heroes and 32 in Rules.DOCK_SCENARIOS else None
         if name in Rules._JOINS_ITEM_HERO or name in (Rules._DREAMS_ITEM_NAME,
                                                       Rules._CHIRON_DIDNT_DIE_NAME):
             return 2.0
@@ -2307,7 +2499,7 @@ class aomWorld(World):
         progression, and drawn on its own RNG, so logic and the rest of the
         seed are as without it.  Returns the items."""
         self.check_bonus_parents: dict[int, str] = {}
-        rng = random.Random(f"{self.multiworld.seed}:{self.player}:fott32_top_up")
+        rng = random.Random(f"{self.ut_seed}:fott32_top_up")
         civ32 = _civ_of_god_name(self.god_assignments.get(32, _VANILLA_GODS[32]))
         held = ([it.name for it in itempool] + list(self.shop_e_forced_items.values())
                 + [it.name for it in self.multiworld.precollected_items[self.player]])
@@ -2405,7 +2597,7 @@ class aomWorld(World):
 
         Pool tiers (in order):
         1. Progression items — section unlocks, age unlocks, unit progression
-        2. Atlantis Key — in pool for atlantis_key mode only; beat_75_percent_of_missions mode gates
+        2. Atlantis Key — in pool for atlantis_key mode only; beat_70_percent_of_missions mode gates
            the Final section directly on completion count (no key item needed)
         3. Useful items — round-robined evenly across types
         4. Filler items — pad any remaining slots; also absorbs items removed
@@ -2419,7 +2611,8 @@ class aomWorld(World):
         final_mode     = self._final_mode()
 
         hero_abilities_on = bool(self.options.hero_abilities.value)
-        hero_ability_types = (Items.HeroSpecialEffect, Items.HeroActionBoost, Items.ArkantosHousing)
+        hero_ability_types = (Items.HeroSpecialEffect, Items.HeroActionBoost, Items.ArkantosHousing,
+                              Items.ChironSwimmingLessons)
         myth_unit_types    = (Items.MythUnitUnlockProgression, Items.MythUnitUnlockUseful,
                                Items.MythUnitUnlockFiller, Items.AtlanteanMythUnitUnlock,
                                Items.ChineseMythUnitUnlock, Items.JapaneseMythUnitUnlock,
@@ -2484,6 +2677,10 @@ class aomWorld(World):
                     _required_hero_unlocks.append(_unlock.item_name)
                 _reachable_heroes |= _heroes
 
+        # Chiron can be on FotT 29-32 only via Chiron didn't die.
+        _chiron_swims = bool((_hero_scenarios["Chiron"] | (_playable & {29, 30, 31, 32}))
+                             & Rules.DOCK_SCENARIOS)
+
         def _hero_of_item(it):
             if it == Items.aomItemData.CHIRON_SWIMMING_LESSONS:
                 return "Chiron"
@@ -2512,6 +2709,10 @@ class aomWorld(World):
             # `self.max_keys_on_keyrings`: 0 -> none, 1 -> per-scenario keys,
             # >=2 -> Key Ring items only.
 
+            # Swimming needs a playable mission with both water and Chiron.
+            if item == Items.aomItemData.CHIRON_SWIMMING_LESSONS and not _chiron_swims:
+                continue
+
             # Section unlock items
             if item_type == Items.Campaign:
                 if item.type.vanilla_campaign == Campaigns.aomCampaignData.FOTT_FINAL:
@@ -2525,10 +2726,10 @@ class aomWorld(World):
                     progression_pool.append(ap_item)
                 continue
 
-            # Atlantis Key — always in pool EXCEPT in beat_75_percent_of_missions mode where Rules.py
-            # beat_75_percent_of_missions mode gates the Final section on completion count instead
+            # Atlantis Key — always in pool EXCEPT in beat_70_percent_of_missions mode where Rules.py
+            # beat_70_percent_of_missions mode gates the Final section on completion count instead
             if item_type == Items.FinalUnlock:
-                if final_mode != FinalScenarios.option_beat_75_percent_of_missions:
+                if final_mode != FinalScenarios.option_beat_70_percent_of_missions:
                     progression_pool.append(self.create_item(item.item_name))
                 continue
 
@@ -2844,6 +3045,10 @@ class aomWorld(World):
                     progression_pool.append(_item)
                 _names[:] = [n for n in _names if not Rules.counts_in_logic(n)]
 
+        self._cap_points_gates(
+            Counter(it.name for it in progression_pool
+                    + [i for i in self.multiworld.precollected_items[self.player] if i.advancement]),
+            _TRIM_MARGINS[0])
         civ_extras = self._split_civ_items(progression_pool, (useful_groups, filler_groups))
 
         # Visible location count:
@@ -2854,7 +3059,7 @@ class aomWorld(World):
         # Gem-shop-locked (when enabled): every other Victory location holds a
         #   Gem (place_gems) and every Progressive Info hint slot holds a
         #   Progressive Shop Info item (place_progressive_shop_info).
-        # The 60 shop item slots remain free fill targets.
+        # The shop item slots remain free fill targets.
         gem_shop_on = self.gem_shop_enabled
         checks = self._checks()
         visible_location_count = len(checks) - 1  # scenario 32 Victory holds the Victory item
@@ -2869,7 +3074,7 @@ class aomWorld(World):
             _n_starting_gems = int(getattr(self, "starting_gems_from_pool", 0))
             locked_gem_count = max(0, locked_gem_count - _n_starting_gems)
             visible_location_count -= locked_gem_count
-            # Active shop item slots (60 at full size) are free fill targets.
+            # Active shop item slots are free fill targets.
             visible_location_count += len(self.shop_active_item_ids)
             # Progressive Shop Info hint slots are locked by
             # Rules.place_progressive_shop_info — do NOT add them.
@@ -2881,7 +3086,7 @@ class aomWorld(World):
         # Progression-legal location count: scenario locations that can host
         # progression items, plus only the shop slots that allow progression
         # (per max_progression_items_in_each_shop; Marsh tier never allows
-        # progression). visible_location_count above includes ALL 60 shop
+        # progression). visible_location_count above includes ALL shop item
         # slots, which masks the real squeeze when shops forbid progression —
         # so we re-check here with the tighter count and fail early with a
         # clear message instead of dying inside Fill.
@@ -2949,9 +3154,8 @@ class aomWorld(World):
         # Flatten useful and filler into shuffled lists
         all_useful  = [n for names in useful_groups.values() for n in names]
         all_filler  = [n for names in filler_groups.values() for n in names]
-        # Infinite padding pool: filler items only (never useful — useful
-        # classification can't land in filler-only shop slots, which are
-        # typically the last slots standing when fill reaches the padding phase).
+        # Infinite padding pool: filler items only (never useful, so the
+        # EXCLUDED slots always have enough filler to fill them).
         # Build from filler_groups (already filtered by campaign/civ/hero-ability
         # exclusions in the main item loop) rather than iterating Items.aomItemData
         # directly — otherwise Chiron/Arkantos/Kastor/etc. filler items would leak
@@ -3046,38 +3250,20 @@ class aomWorld(World):
                 else:
                     self.shop_e_forced_items[_lid] = _e_placeholder()
 
-        # Useful-pool capacity guard.  `useful` items cannot land in
-        # filler-only shop slots (~half of the non-Marsh shop slots).  Marsh
-        # slots and the rest accept useful, so exclude Marsh-tier members
-        # from the filler-only count when sizing capacity.  If the useful
-        # list is longer than that capacity, Fill's remaining_fill phase
-        # errors with "No more spots to place N items".  Trim the surplus
-        # from the unique-useful list and let the infinite filler padding
-        # loop downstream cover those slots with filler/traps instead.
-        # This is the "swap to filler when squeezed" behavior.
-        from .locations.Locations import TIER_ITEM_IDS as _TIER_IDS
-        _marsh_ids = set(_TIER_IDS.get("A", []))
-        _filler_only_locs = getattr(self, "shop_filler_only", set())
-        _excluded_locs    = getattr(self, "shop_excluded_ids", set())
-        # Marsh slots accept useful (per Rules.py dispatch order: is_marsh
-        # check fires before filler_only check), so exclude them from the
-        # filler-only reduction.  EXCLUDED slots take precedence over Marsh
-        # and reject useful regardless, so they always shrink capacity.
-        _strict_filler_only_count = sum(
-            1 for lid in _filler_only_locs
-            if lid not in _marsh_ids and lid not in _excluded_locs
-        )
-        _excluded_count = len(_excluded_locs) + len(Rules.FOTT_32_FILLER_OBJECTIVES)
+        # Useful-pool capacity guard.  If the useful list is longer than the
+        # slots that can hold it, Fill's remaining_fill phase errors with "No
+        # more spots to place N items".  Trim the surplus and let the infinite
+        # filler padding loop downstream cover those slots instead.
+        _excluded_count = len(Rules.FOTT_32_FILLER_OBJECTIVES)
         # Safety buffer: AP's fill is not optimal — useful items can fail to
         # place even when the raw count fits, because filler items might grab
         # useful-capable slots before the last few useful items are placed.
         # Reserve ~10% of capacity as slack so the filler pool always has more
-        # room than the strict filler-only demand.
+        # room than the filler-only (EXCLUDED) demand.
         _safety = (visible_location_count - len(progression_pool)) // 6
         useful_capacity = max(
             0,
             visible_location_count
-            - _strict_filler_only_count
             - _excluded_count
             - len(progression_pool)
             - _safety
@@ -3088,8 +3274,7 @@ class aomWorld(World):
             logger.warning(
                 f"AoMR: useful pool ({len(all_useful)}) exceeds useful-capable "
                 f"slot count ({useful_capacity} = {visible_location_count} slots "
-                f"- {_strict_filler_only_count} strict-filler-only - "
-                f"{_excluded_count} excluded - {len(progression_pool)} "
+                f"- {_excluded_count} excluded - {len(progression_pool)} "
                 f"progression). Dropping {_trimmed} useful items; filler "
                 "padding will cover those slots."
             )
@@ -3101,9 +3286,7 @@ class aomWorld(World):
         #     Useful exhausted mid-phase → draw filler that turn instead.
         #     Filler exhausted mid-phase → cycle infinite non-starting-army filler.
         #   Padding phase (both pools exhausted): pure filler from the infinite
-        #     filler pool.  No useful items in padding — useful classification
-        #     cannot land in filler-only shop slots, which are typically the
-        #     last slots remaining when fill reaches the padding phase.
+        #     filler pool.  No useful items in padding.
         # Trap replacement: filler/overflow turns roll against trap_pct; useful turns roll
         # against useful_trap_pct (10% of trap_pct).
         itempool: list[Item] = []
@@ -3204,7 +3387,9 @@ class aomWorld(World):
         # items only if the estimate outran the real filler.
         if self.filler_gem_count:
             _filler_names = {it.item_name for it in Items.filler_items}
-            _filler_spots = [i for i, it in enumerate(itempool) if it.name in _filler_names]
+            # Not the point items logic promoted to progression: the seed needs those.
+            _filler_spots = [i for i, it in enumerate(itempool)
+                             if it.name in _filler_names and not it.advancement]
             _gem_spots = self.random.sample(_filler_spots, min(self.filler_gem_count, len(_filler_spots)))
             for _kind in (ItemClassification.trap, ItemClassification.useful):
                 _short = self.filler_gem_count - len(_gem_spots)
@@ -3227,8 +3412,12 @@ class aomWorld(World):
             )
 
         # Authoritative feasibility clamp — now that the real pool exists, tighten
-        # the 75% threshold against actual point-item counts (the generate_early
+        # the 70% threshold against actual point-item counts (the generate_early
         # clamp overcounts with 99-of-everything). Runs before set_rules/slot_data.
+        self._cap_points_gates(
+            Counter(it.name for it in itempool
+                    + list(self.multiworld.precollected_items[self.player]) if it.advancement),
+            1.0)
         self._reclamp_final_threshold(itempool)
 
         # Pre-collected starting Gems (from start_inventory_from_pool: Gem: N).
@@ -3251,10 +3440,12 @@ class aomWorld(World):
         # Split itempool: route a percentage of filler items into
         # self.local_filler_items so pre_fill can place them locally.
         local_pct = self.options.local_filler_frequency.value  # 0-75
-        if local_pct > 0 and self.multiworld.players > 1:
+        if local_pct > 0 and self.ut_players > 1:
             filler_item_names = {item.item_name for item in Items.filler_items}
+            # Not the point items logic promoted to progression: pre_fill places
+            # these without checking item rules.
             filler_indices = [i for i, it in enumerate(itempool)
-                              if it.name in filler_item_names]
+                              if it.name in filler_item_names and not it.advancement]
             n_local = int(len(filler_indices) * (local_pct / 100))
             self.random.shuffle(filler_indices)
             local_indices = set(filler_indices[:n_local])
@@ -3370,10 +3561,11 @@ class aomWorld(World):
         data: dict = {
             "version_public": 0,
             "version_major":  2,
-            "version_minor":  5,
+            "version_minor":  6,
             "disabled_campaigns": [c.id for c in self.disabled_campaigns],
             "excluded_scenarios": sorted(getattr(self, "excluded_scenarios", set())),
             "points_scale":   float(getattr(self, "points_scale", 1.0)),
+            "points_caps":    {str(n): c for n, c in self.points_caps.items()},
             "world_id":       ((time.time_ns() >> 17) + self.player) & 0x7FFF_FFFF,
             "final_mode":     int(self.options.final_scenarios.value),
             "x_scenarios":    int(self.final_threshold),
@@ -3382,6 +3574,9 @@ class aomWorld(World):
             "relicsanity":    self.relicsanity_enabled,
             "optional_objectives": self.optional_objectives_enabled,
             "excluded_civs":  sorted(self.effective_excluded_civs),
+            "ut_seed":        str(self.ut_seed),
+            "ut_players":     self.ut_players,
+            "ut_options":     self.ut_options,
         }
         # Every copy of this slot's items, wherever placed (Civilizations tab).
         _items = [loc.item for loc in self.multiworld.get_filled_locations()]
@@ -3405,7 +3600,7 @@ class aomWorld(World):
         data["death_link"]            = bool(self.options.death_link.value)
         data["restart_sends_death_link"] = bool(self.options.restart_sends_death_link.value)
         data["lose_town_center_sends_death_link"] = bool(self.options.lose_town_center_sends_death_link.value)
-        data["lose_x_units"]          = int(self.options.lose_x_units.value)
+        data["lose_x_villagers_sends_death_link"] = int(self.options.lose_x_villagers_sends_death_link.value)
         data["trap_link"]             = bool(self.options.trap_link.value)
         data["death_link_traps"] = sorted(
             it.type.trap_type for it in Items.aomItemData
@@ -3480,9 +3675,10 @@ class aomWorld(World):
             #   C — HINT_1 is PSI; remaining hints                  random(1..2)
             #   D — HINT_1 is PSI; no other hints
             # Mission count is rolled once at gen time so it appears as a
-            # static value on the button.  Smaller seeds scale the upper bound.
+            # static value on the button.  Smaller seeds scale the upper bound,
+            # never below 2 so every button is a real roll.
             _MISSION_RANGES = {
-                t: (1, max(1, _round_half_up(hi * self.shop_scale)))
+                t: (1, max(2, _round_half_up(hi * self.shop_scale)))
                 for t, hi in (("A", 4), ("B", 3), ("C", 2))
             }
             shop_hint_config: dict[str, dict] = {}

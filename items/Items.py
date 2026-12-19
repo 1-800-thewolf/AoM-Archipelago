@@ -146,7 +146,7 @@ class TitanAgeUnlock:
 @dataclass
 class FinalUnlock:
     """Atlantis Key — gates the Final section in atlantis_key mode (FinalScenarios
-    option).  Placed in the random pool; in beat_75_percent_of_missions mode it is omitted entirely."""
+    option).  Placed in the random pool; in beat_70_percent_of_missions mode it is omitted entirely."""
     pass
 
 

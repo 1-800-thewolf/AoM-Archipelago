@@ -36,6 +36,10 @@ matching fact has had to be extracted by hand from playtest reports:
                               lines kill ALL check detection with no error
   * progress               -- scenarios beaten, checks sent vs missing, items
                               received in order, shop purchases, gems, traps
+  * traps                  -- every trap the game fired (live ap_out_*_TR_*
+                              files): target, position, and whether the cast
+                              landed (charge spent) or was refused, with the
+                              state that decides it
   * cache / sessions       -- ap_randomizer_cache listing + the session jsons
                               (sent checks, shop, traps) verbatim
   * processes              -- is AoMRT_s.exe running, is its window hung,
@@ -343,6 +347,94 @@ def _ap_section(ctx):
     }
 
 
+def _decode_trap_report(name, at, names, scenarios):
+    """One ap_out_*_TR_* file name (APTrapReport in archipelago.xs) as a dict."""
+    from .GameClient import _LIVE_TRAP_RE
+    m = _LIVE_TRAP_RE.match(name)
+    if not m:
+        return None
+    f = dict(part.split("-", 1) for part in m.group(4).split("_") if "-" in part)
+    num = lambda k: int(f[k]) if re.fullmatch(r"-?\d+", f.get(k, "")) else None
+    row = {"time": datetime.datetime.fromtimestamp(at).strftime("%Y-%m-%d %H:%M:%S"),
+           "mission_ms": int(m.group(2)), "kind": m.group(3).upper(),
+           "scenario": scenarios.get(num("s"), f.get("s")), "file": name}
+    trap = lambda n: names.get(n, f"type {n}")
+    if row["kind"] == "MISS":
+        row["text"] = ("no valid target, not cast: "
+                       + ", ".join(trap(int(n)) for n in f.get("t", "").split("-") if n.isdigit()))
+        return row
+    row["trap"] = trap(num("t"))
+    if row["kind"] == "TRY":
+        row["target"] = f"{f.get('u')} of player {f.get('o')} at x {f.get('x')} z {f.get('z')}"
+        if (f.get("x2"), f.get("z2")) != (f.get("x"), f.get("z")):
+            row["target"] += f", towards x {f.get('x2')} z {f.get('z2')}"
+        x, z, mx, mz = num("x"), num("z"), num("m"), num("n")
+        if None not in (x, z, mx, mz):
+            row["edge"] = min(x, z, mx - x, mz - z)
+            row["target"] += f" (map {mx} x {mz}, {row['edge']} from the edge)"
+        row["text"] = f"{row['trap']} ({f.get('src')}) -> {row['target']}"
+        return row
+    before, after = num("b"), num("a")
+    row["landed"] = None if before is None or after is None else after > before
+    why = []
+    if not row["landed"]:
+        if num("v") == 0:
+            why.append("player 12 can't see the target")
+        if num("cd") == 1:
+            why.append("power on cooldown")
+        if num("e") == 0:
+            why.append("player 1 is not player 12's enemy")
+        if num("s0") == 0:
+            why.append("power missing from player 12's slot 0")
+        if num("c") == 0:
+            why.append("no charge left")
+    row["text"] = (f"{row['trap']} " + ("LANDED" if row["landed"] else "REFUSED BY THE GAME")
+                   + (": " + "; ".join(why) if why else
+                      "" if row["landed"] else ": nothing obvious, likely the target's type or a spot too close to the map edge")
+                   + f"  [used {before}->{after}, charges {f.get('c')}, cooldown {f.get('cd')}, "
+                     f"effect seen {f.get('act')}, sees target {f.get('v')}, enemy {f.get('e')}, "
+                     f"in slot 0 {f.get('s0')}, powers on bar {f.get('n')}]")
+    return row
+
+
+def _traps_section(ctx):
+    """What every recent trap did in the game, newest last.  Also reads report
+    files the client hasn't polled yet, so /logs right after a trap has it."""
+    gc = _gc(ctx)
+    if gc is None:
+        return {"note": "no client context (bundle built offline)"}
+    from ..items.Items import Trap, aomItemData
+    from ..locations.Scenarios import aomScenarioData
+    from .GameClient import _LIVE_TRAP_RE, live_signal_tag
+    names = {it.type.trap_type: it.item_name.replace("Trap: ", "", 1)
+             for it in aomItemData if it.type_data == Trap}
+    scenarios = {s.global_number: s.display_name for s in aomScenarioData}
+    seen = {r["file"]: r["at"] for r in list(gc.trap_reports)}
+    tag = live_signal_tag(gc)
+    foreign = 0
+    for entry in os.scandir(gc.trigger_folder):
+        m = _LIVE_TRAP_RE.match(entry.name)
+        if not m or entry.name in seen:
+            continue
+        if int(m.group(1)) == tag:
+            seen[entry.name] = entry.stat().st_mtime
+        else:
+            foreign += 1
+    rows = [_decode_trap_report(n, at, names, scenarios)
+            for n, at in sorted(seen.items(), key=lambda kv: kv[1])]
+    rows = [r for r in rows if r]
+    last = None
+    for r in rows:                      # the END file has no room for the target
+        if r["kind"] == "TRY":
+            last = r
+        elif r["kind"] == "END" and last and last["trap"] == r["trap"]:
+            r["target"] = last["target"]
+            r["text"] += f"  target: {last['target']}"
+    return {"queue": [names.get(t, str(t)) for t in list(gc.trap_queue)],
+            "reports": rows,
+            "reports_from_other_seeds": foreign}
+
+
 def _options_section(ctx):
     """The options AS GENERATED, rendered readable. slot_data.json ships the
     raw dict; this is the same information with ids resolved to names -- gods
@@ -354,7 +446,7 @@ def _options_section(ctx):
     snames = _scenario_names()
     cnames = _campaign_names()
     sn = lambda sid: snames.get(sid, str(sid))
-    final_modes = {0: "beat_75_percent_of_missions", 1: "always_open", 2: "atlantis_key"}
+    final_modes = {0: "beat_70_percent_of_missions", 1: "always_open", 2: "atlantis_key"}
     out = {
         "final_mode": final_modes.get(gc.final_mode, gc.final_mode),
         "x_scenarios_threshold": gc.x_scenarios_threshold,
@@ -992,6 +1084,21 @@ def _render_report(m):
     elif isinstance(glog, dict):
         p(f"AoM game log     : {glog.get('note') or glog.get('error')}")
     p()
+    p("-- traps " + "-" * 51)
+    traps = m.get("traps")
+    if isinstance(traps, dict) and "reports" in traps:
+        p(f"queued           : {', '.join(traps['queue']) or 'none'}")
+        for r in traps["reports"][-30:]:
+            p(f"  {r['time']}  {r['scenario']} +{r['mission_ms'] // 1000}s  "
+              f"{r['kind']:<4} {r['text']}")
+        if not traps["reports"]:
+            p("  no trap reports (no trap fired, or the mission runs scripts "
+              "older than trap reports)")
+        if traps["reports_from_other_seeds"]:
+            p(f"  {traps['reports_from_other_seeds']} report files from another seed ignored")
+    elif isinstance(traps, dict):
+        p(traps.get("note") or traps.get("error"))
+    p()
     p("-- AoM user folders (one per Steam account) " + "-" * 16)
     folders = m.get("aom_folders")
     if isinstance(folders, dict) and "entries" in folders:
@@ -1060,7 +1167,7 @@ def _render_report(m):
     p("-- options as generated " + "-" * 36)
     p(f"final mode       : {opts.get('final_mode')}"
       + (f" (threshold {opts.get('x_scenarios_threshold')})"
-         if opts.get("final_mode") == "beat_75_percent_of_missions" else ""))
+         if opts.get("final_mode") == "beat_70_percent_of_missions" else ""))
     p(f"random gods      : {opts.get('random_major_gods')}   "
       f"gem shop: {opts.get('gem_shop')} (opens per {opts.get('wins_to_open_shop')} wins)   "
       f"shop E: {opts.get('shop_e_enabled')}")
@@ -1190,6 +1297,7 @@ def build_bundle(ctx=None, out_dir=None):
         "ap_mod": _safe(_ap_mod_section, ctx),
         "ai_log": _safe(_ai_log_section, ctx),
         "game_log": _safe(_game_log_section, ctx),
+        "traps": _safe(_traps_section, ctx),
         "cache": _safe(_cache_section, ctx),
         "processes": _safe(_process_section, ctx),
     }

@@ -2636,6 +2636,107 @@ int APTrapQueryPurgeTarget()
     return (uid);
 }
 
+// A random P1 unit that Curse / Lullaby / Smiting Gust / Earth Monster affect:
+// they skip villagers, flyers and LogicalTypeDivineImmunity (FotT heroes), and
+// Curse skips every hero.  Aimed at anything else the cast spends its charge
+// and does nothing.  Returns -1 if there is none (trap then re-queued).
+int APTrapQueryAffectedMilitary(bool allowHeroes = true)
+{
+    xsSetContextPlayer(1);
+    int qid = kbUnitQueryCreate("APTrapAMQ");
+    kbUnitQuerySetPlayerID(qid, 1);
+    kbUnitQuerySetUnitType(qid, kbGetUnitTypeID("LogicalTypeLandMilitary"));
+    kbUnitQuerySetIgnoreKnockedOutUnits(qid, true);
+    kbUnitQuerySetState(qid, cUnitStateAlive);
+    kbUnitQueryExecute(qid);
+    int[] res = kbUnitQueryGetResults(qid);
+    kbUnitQueryDestroy(qid);
+    int sz = res.size();
+    if (sz <= 0) { xsSetContextPlayer(12); return (-1); }
+    int immune = kbGetUnitTypeID("LogicalTypeDivineImmunity");
+    int flyer = kbGetUnitTypeID("AbstractFlyingUnit");
+    int hero = kbGetUnitTypeID("Hero");
+    int[] pick = new int(sz, -1);
+    int pickCount = 0;
+    int i = 0;
+    for (i = 0; i < sz; i++)
+    {
+        bool ok = true;
+        if (APTrapIsHidden(res[i]) == true) { ok = false; }
+        if (kbUnitIsType(res[i], immune) == true) { ok = false; }
+        if (kbUnitIsType(res[i], flyer) == true) { ok = false; }
+        if (allowHeroes == false)
+        {
+            if (kbUnitIsType(res[i], hero) == true) { ok = false; }
+        }
+        if (ok == true) { pick[pickCount] = res[i]; pickCount++; }
+    }
+    xsSetContextPlayer(12);
+    if (pickCount > 0) { return (pick[xsRandInt(0, pickCount - 1)]); }
+    return (-1);
+}
+
+// Second point for the powers a player aims by dragging an arrow: they travel
+// from the target towards it, and with both points equal they have no
+// direction (Great Flood showed no wave).  Another P1 building or unit keeps
+// the point on the map and sends the power through the player's side.
+vector APTrapDirectionPoint(vector from = vector(0, 0, 0))
+{
+    int i = 0;
+    for (i = 0; i < 12; i++)
+    {
+        int other = -1;
+        if (i < 6) { other = APTrapQueryBuilding(1); }
+        else { other = APTrapQueryRandom(1, "default"); }
+        if (other >= 0)
+        {
+            vector to = trUnitGetPosition(other);
+            if (xsVectorDistanceXZ(from, to) >= 8.0) { return (to); }
+        }
+    }
+    return (xsVectorTranslateXZ(from, 15.0, xsRandFloat(0.0, 6.28)));
+}
+
+// v moved to at least margin away from every map edge.
+vector APTrapInsideMap(vector v = vector(0, 0, 0), float margin = 0.0)
+{
+    float x = xsVectorDot(v, xsVectorCreate(1.0, 0.0, 0.0));
+    float y = xsVectorDot(v, xsVectorCreate(0.0, 1.0, 0.0));
+    float z = xsVectorDot(v, xsVectorCreate(0.0, 0.0, 1.0));
+    float maxX = kbGetMapXSize() - margin;
+    float maxZ = kbGetMapZSize() - margin;
+    if (x < margin) { x = margin; }
+    if (z < margin) { z = margin; }
+    if (x > maxX) { x = maxX; }
+    if (z > maxZ) { z = maxZ; }
+    return (xsVectorCreate(x, y, z));
+}
+
+// How far from every map edge a trap power must be cast.  The game refuses these
+// when anything they create would land off the map: Great Flood's outer waves
+// start 20 to each side, the others scatter units or need room for a model.
+float APTrapEdgeMargin(int trapType = 0)
+{
+    if (trapType == 45) { return (22.0); }                      // Great Flood
+    if (trapType == 22) { return (18.0); }                      // Ancestors
+    if (trapType == 12) { return (16.0); }                      // Plague of Serpents
+    if (trapType == 46) { return (12.0); }                      // Volcano
+    if (trapType == 17 || trapType == 25 || trapType == 30 ||
+        trapType == 37 || trapType == 49 || trapType == 41) { return (6.0); }  // Carnivora, Nidhogg, Yinglong, Infestation, Fei Beasts, Starfall
+    if (trapType == 29) { return (8.0); }                       // Corrupted Ground
+    return (0.0);
+}
+
+// Pestilence only shuts down military production buildings, towers and docks.
+int APTrapQueryPestilenceTarget()
+{
+    int uid = APTrapQueryRandom(1, "LogicalTypeMilitaryProductionBuilding");
+    if (uid < 0) { uid = APTrapQueryRandom(1, "AbstractTower"); }
+    if (uid < 0) { uid = APTrapQueryRandom(1, "Dock"); }
+    if (uid < 0) { uid = APTrapQueryBuilding(1); }
+    return (uid);
+}
+
 // Corrupted Ground: a P1 unit with a P2 unit within 20 (both sides inside
 // the 30 radius), else a random P2 unit.
 int APTrapQueryCorruptedGroundTarget()
@@ -2774,6 +2875,63 @@ string APTrapGetName(int trapType = 0)
     return ("Unknown Trap");
 }
 
+// Trap reports for the client's /logs: each writes one file named
+// trigger\ap_out_<tag>_TR_<ms>_<kind>_<key>-<value>_....trg (the AI log only
+// reaches the disk when a mission ends).  TRY = power invoked, END = state 2 s
+// later (used count unchanged = the game refused the cast), MISS = no target.
+// Keep the fields short: the whole path must stay under Windows' 260 limit.
+string gAPTrapRepPower  = "";
+int    gAPTrapRepUsed0  = 0;
+int    gAPTrapRepType   = 0;
+int    gAPTrapRepAt     = -1;
+bool   gAPTrapRepActive = false;
+string gAPTrapMissTypes = "";
+int    gAPTrapMissCount = 0;
+int    gAPTrapRetryType = 0;   // trap the game just refused, cast again at a new target
+int    gAPTrapRetries   = 0;
+
+void APTrapReport(string kind = "", string fields = "")
+{
+    int liveTag = trQuestVarGet("APLiveTag");
+    if (liveTag == 0) { return; }
+    trExecuteConsoleCommand("uiSaveTriggers(\"ap_out_" + liveTag + "_TR_" + xsGetTimeMS() + "_" + kind + "_" + fields + "\")");
+}
+
+void APTrapReportTry(int trapType = 0, int uid = -1, string source = "")
+{
+    gAPTrapRepType = trapType;
+    gAPTrapRepAt = xsGetTimeMS();
+    gAPTrapRepActive = false;
+    int tx = xsFloatToInt(xsVectorDot(gAPTrapPos, xsVectorCreate(1.0, 0.0, 0.0)));
+    int tz = xsFloatToInt(xsVectorDot(gAPTrapPos, xsVectorCreate(0.0, 0.0, 1.0)));
+    int tx2 = xsFloatToInt(xsVectorDot(gAPTrapPos2, xsVectorCreate(1.0, 0.0, 0.0)));
+    int tz2 = xsFloatToInt(xsVectorDot(gAPTrapPos2, xsVectorCreate(0.0, 0.0, 1.0)));
+    APTrapReport("TRY", "t-" + trapType + "_s-" + gAPScenarioId + "_src-" + source + "_u-" + kbProtoUnitGetName(kbUnitGetProtoUnitID(uid)) + "_o-" + kbUnitGetPlayerID(uid) + "_x-" + tx + "_z-" + tz + "_x2-" + tx2 + "_z2-" + tz2 + "_m-" + xsFloatToInt(kbGetMapXSize()) + "_n-" + xsFloatToInt(kbGetMapZSize()));
+    xsEnableRule("APTrapReportWatch");
+}
+
+void APTrapReportEnd()
+{
+    int pid = kbGodPowerGetID(gAPTrapRepPower);
+    int slots = 0;
+    int slot = 0;
+    for (slot = 0; slot < 10; slot++)
+    {
+        if (kbGodPowerGetIDInSlot(slot, 12) >= 0) { slots++; }
+    }
+    int slot0 = 0;
+    if (kbGodPowerGetIDInSlot(0, 12) == pid) { slot0 = 1; }
+    xsSetContextPlayer(12);
+    int vis = xsBoolToInt(kbLocationVisible(gAPTrapPos));
+    int enemy = xsBoolToInt(kbPlayerIsEnemy(1));
+    int cd = xsBoolToInt(kbGodPowerIsOnCooldown(pid, 12));
+    int act = xsBoolToInt(gAPTrapRepActive);
+    gAPTrapRetryType = 0;
+    if (kbGodPowerGetNumUsedTimes(pid, 12) <= gAPTrapRepUsed0) { gAPTrapRetryType = gAPTrapRepType; }
+    APTrapReport("END", "t-" + gAPTrapRepType + "_s-" + gAPScenarioId + "_b-" + gAPTrapRepUsed0 + "_a-" + kbGodPowerGetNumUsedTimes(pid, 12) + "_c-" + kbGodPowerGetNumCharges(pid, 12) + "_cd-" + cd + "_act-" + act + "_v-" + vis + "_e-" + enemy + "_s0-" + slot0 + "_n-" + slots);
+    gAPTrapRepAt = -1;
+}
+
 // A plain grant per trap would fill player 12's 4-slot god power bar (a
 // scenario may already use one), so every trap power goes into slot 0.
 // ignoreCooldown false: only then does a landed cast spend its charge, so the
@@ -2782,29 +2940,18 @@ string APTrapGetName(int trapType = 0)
 // with their target selected, like the editor's "God Power: Invoke" effect.
 void APTrapCast(string power = "", int target = -1)
 {
+    gAPTrapRepPower = power;
+    gAPTrapRepUsed0 = kbGodPowerGetNumUsedTimes(kbGodPowerGetID(power), 12);
     trGodPowerGrantAtSlot(12, power, 1, 0, 0, false, false);
     if (target >= 0) { trUnitSelectByID(target); }
     trGodPowerInvoke(12, power, gAPTrapPos, gAPTrapPos2, false);
     trUnitSelectClear();
 }
 
-// APTrapExecuteTrap â€" central dispatch for trap effects.  Each branch
-// either casts a god power from Player 12 (so allies are unaffected) or
-// applies an immediate effect.  Trap types here MUST match the Python
-// `Trap.trap_type` field on aomItemData entries.
-//
-// Args:
-//   trapType â€" 1..N matching cAPTrap* / aomItemData.TRAP_*.trap_type.
-//   fromQueue â€" false for a Death Link trap: it never came from the trap
-//               queue, so it must not tell the client to pop the queue.
-bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true)
+// The unit or building a trap is aimed at, -1 if there is none.
+int APTrapPickTarget(int trapType = 0)
 {
-    // Targeting â€" every trap needs a valid unit/building for its position.
-    // Returning false here lets APTrapTimer push the trap back to the
-    // queue tail and retry later (e.g. once buildings/military exist).
-    int _uid  = -1;
-    gAPTrapPos = vector(0, 0, 0);
-
+    int _uid = -1;
     // Friendly powers target P2; unit-targeted powers pick cUnitTypeUnit;
     // hostile area powers pick random P1 cUnitTypeUnit
     if (trapType == 7)
@@ -2820,10 +2967,15 @@ bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true)
         if (_uid < 0) { _uid = APTrapQueryRandom(5, "TownCenter"); }
         if (_uid < 0) { _uid = APTrapQueryRandom(6, "TownCenter"); }
     }
-    else if (trapType == 23 || trapType == 10 || trapType == 14 ||
+    else if (trapType == 23)
+    {
+        _uid = APTrapQueryPestilenceTarget();
+        if (_uid < 0) { _uid = APTrapQueryRandom(1, "default"); }
+    }
+    else if (trapType == 10 || trapType == 14 ||
              trapType == 43 || trapType == 44 || trapType == 45 || trapType == 46)
     {
-        // Building-target traps (Pestilence / Earthquake / TartarianGate /
+        // Building-target traps (Earthquake / TartarianGate /
         // Undermine / DroughtLand / GreatFlood / Volcano) â†’ random P1 building
         _uid = APTrapQueryBuilding(1);
         if (_uid < 0) { _uid = APTrapQueryRandom(1, "default"); }
@@ -2843,6 +2995,16 @@ bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true)
         // Chaos only lands on military units (in-game: on villagers or buildings
         // the charge stays unspent).
         _uid = APTrapQueryRandom(1, "MilitaryUnit");
+    }
+    else if (trapType == 11)
+    {
+        // Curse → soldiers and myth units only, never heroes
+        _uid = APTrapQueryAffectedMilitary(false);
+    }
+    else if (trapType == 34 || trapType == 38 || trapType == 40)
+    {
+        // Smiting Gust / Lullaby / Earth Monster → military the power can affect
+        _uid = APTrapQueryAffectedMilitary(true);
     }
     else if (trapType == 37)
     {
@@ -2879,8 +3041,85 @@ bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true)
         // All other traps â†’ random P1 military unit
         _uid = APTrapQueryRandom(1, "default");
     }
+    return (_uid);
+}
 
-    if (_uid < 0) { return (false); }
+// Powers the game refuses to cast on water (measured with ships as targets).
+bool APTrapNeedsLand(int trapType = 0)
+{
+    return (trapType == 14 || trapType == 18 || trapType == 23 || trapType == 25 ||
+            trapType == 29 || trapType == 30 || trapType == 31 || trapType == 32 ||
+            trapType == 37 || trapType == 41 || trapType == 46 || trapType == 49);
+}
+
+// Is the unit on water, or is there water at distance r from it?
+bool APTrapOnWater(int uid = -1, float r = 0.0)
+{
+    vector pos = trUnitGetPosition(uid);
+    if (kbAreaGetType(kbAreaGetIDByPosition(pos)) == cAreaTypeWater) { return (true); }
+    if (r <= 0.0) { return (false); }
+    int i = 0;
+    for (i = 0; i < 8; i++)
+    {
+        if (kbAreaGetType(kbAreaGetIDByPosition(xsVectorTranslateXZ(pos, r, 0.7854 * i))) == cAreaTypeWater) { return (true); }
+    }
+    return (false);
+}
+
+// APTrapExecuteTrap â€" central dispatch for trap effects.  Each branch
+// either casts a god power from Player 12 (so allies are unaffected) or
+// applies an immediate effect.  Trap types here MUST match the Python
+// `Trap.trap_type` field on aomItemData entries.
+//
+// Args:
+//   trapType â€" 1..N matching cAPTrap* / aomItemData.TRAP_*.trap_type.
+//   fromQueue â€" false for a Death Link trap: it never came from the trap
+//               queue, so it must not tell the client to pop the queue.
+//   retry -- true when the game refused this trap's last cast: no second
+//           banner, sound or queue pop.
+bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true, bool retry = false)
+{
+    // Targeting â€" every trap needs a valid unit/building for its position.
+    // Returning false here lets APTrapTimer push the trap back to the
+    // queue tail and retry later (e.g. once buildings/military exist).
+    int _uid  = -1;
+    gAPTrapPos = vector(0, 0, 0);
+
+    _uid = APTrapPickTarget(trapType);
+    if (APTrapNeedsLand(trapType) == true)
+    {
+        // Best a target with dry ground around it, else one at the shore, else none
+        // (the trap is then re-queued).  A fleet can crowd out the land units, so
+        // the last tries take any P1 building.
+        int _dry = -1;
+        int _tries = 0;
+        for (_tries = 0; _tries < 24; _tries++)
+        {
+            if (_tries > 0) { _uid = APTrapPickTarget(trapType); }
+            if ((_tries >= 14) && (trapType != 18)) { _uid = APTrapQueryBuilding(1); }
+            if (_uid >= 0)
+            {
+                if (APTrapOnWater(_uid, 0.0) == false)
+                {
+                    _dry = _uid;
+                    if (APTrapOnWater(_uid, 8.0) == false) { break; }
+                }
+            }
+        }
+        _uid = _dry;
+    }
+
+    if (_uid < 0)
+    {
+        if (gAPTrapMissCount < 8) { gAPTrapMissTypes = gAPTrapMissTypes + "-" + trapType; }
+        gAPTrapMissCount++;
+        xsEnableRule("APTrapReportWatch");
+        return (false);
+    }
+
+    // A new trap within 2 s of the last one: report the last one now.
+    if (gAPTrapRepAt >= 0) { APTrapReportEnd(); gAPTrapRetryType = 0; }
+    if (retry == false) { gAPTrapRetries = 0; }
 
     gAPTrapPos = trUnitGetPosition(_uid);
     gAPTrapPos2 = gAPTrapPos;
@@ -2891,6 +3130,21 @@ bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true)
         gAPTrapPos2 = xsVectorTranslateXZ(gAPTrapPos, 7.0, _theta);
         gAPTrapPos = xsVectorTranslateXZ(gAPTrapPos, -7.0, _theta);
     }
+    else if (trapType == 3 || trapType == 28 || trapType == 34 || trapType == 35 ||
+             trapType == 36 || trapType == 43 || trapType == 45)
+    {
+        // Locust Swarm / Inferno / Smiting Gust / Divine Slash / Dragon Typhoon /
+        // Undermine / Great Flood
+        gAPTrapPos2 = APTrapDirectionPoint(gAPTrapPos);
+    }
+    float _margin = APTrapEdgeMargin(trapType);
+    if (_margin > 0.0)
+    {
+        vector _inside = APTrapInsideMap(gAPTrapPos, _margin);
+        if (trapType != 45) { gAPTrapPos2 = _inside; }
+        else if (xsVectorDistanceXZ(_inside, gAPTrapPos) >= 3.0) { gAPTrapPos2 = gAPTrapPos; }  // flow towards the target
+        gAPTrapPos = _inside;
+    }
     trQuestVarSet("APTrapLastTarget", _uid);
 
     // Announce only when the trap actually fires.
@@ -2898,9 +3152,12 @@ bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true)
     // XS runs "x = a + x" as "x + a": build the prefixed name in a new variable.
     string _shown = _name;
     if (fromQueue == false) { _shown = gAPTrapSource + "! " + _name; }
-    trMessageSetText("<color0.788,0.412,0.373>" + _shown + " trap triggered</color>", 6);
-    trSoundPlayFN("campaign\\fott\\cinematics\\fott28_b\\rocktumble.mp3");
-    gAPGongQuietUntil = xsGetTimeMS() + 5500;
+    if (retry == false)
+    {
+        trMessageSetText("<color0.788,0.412,0.373>" + _shown + " trap triggered</color>", 6);
+        trSoundPlayFN("campaign\\fott\\cinematics\\fott28_b\\rocktumble.mp3");
+        gAPGongQuietUntil = xsGetTimeMS() + 5500;
+    }
 
     // Disable god power blocking before invoke, re-enable after
     trGodPowerEnableBlocking(false);
@@ -2962,9 +3219,45 @@ bool APTrapExecuteTrap(int trapType = 0, bool fromQueue = true)
 
     trGodPowerEnableBlocking(true);
 
+    string _src = "Queue";
+    if (fromQueue == false)
+    {
+        _src = "DeathLink";
+        if (gAPTrapSource == "Trap Link") { _src = "TrapLink"; }
+    }
+    if (retry == true) { _src = "Retry"; }
+    APTrapReportTry(trapType, _uid, _src);
+
     // Signal client â€" log flushed at scenario end, client counts these
     if (fromQueue == true) { trExecuteOnAI(12, "APTrapFiredSignal"); }
     return (true);
+}
+
+rule APTrapReportWatch
+highFrequency
+inactive
+{
+    if (gAPTrapMissCount > 0)
+    {
+        // Death Link tries several traps in one update: one file for all of them.
+        APTrapReport("MISS", "s-" + gAPScenarioId + "_t" + gAPTrapMissTypes);
+        gAPTrapMissTypes = "";
+        gAPTrapMissCount = 0;
+        return;
+    }
+    if (gAPTrapRepAt >= 0)
+    {
+        if (kbGodPowerCheckActive(kbGodPowerGetID(gAPTrapRepPower), 12) == true) { gAPTrapRepActive = true; }
+        if (xsGetTimeMS() - gAPTrapRepAt < 2000) { return; }
+        APTrapReportEnd();
+        if ((gAPTrapRetryType > 0) && (gAPTrapRetries < 3))
+        {
+            gAPTrapRetries++;
+            APTrapExecuteTrap(gAPTrapRetryType, false, true);
+            return;
+        }
+    }
+    xsDisableSelf();
 }
 
 // -----------------------------------------------------------------------
@@ -2985,8 +3278,13 @@ bool gAPDLBusy        = false;
 int  gAPDLStartMs     = 0;
 int  gAPDLEventId     = 30000;
 int  gAPDLTownCenters = -1;
-int  gAPDLUnitsLostBase = 0;
-int  gAPDLUnitsLostLast = 0;
+// Villager Death Link: player-1 villagers and fishing ships alive last tick,
+// the Units Lost stat then, the count toward APDeathLinkLoseUnits, and the
+// game time until which losses don't count (the client's Death Link cooldown).
+int[] gAPDLVilIds       = default;
+int  gAPDLVilStat       = 0;
+int  gAPDLVilLost       = 0;
+int  gAPDLVilFreezeUntil = 0;
 // Sent: after the client really sends one it adds ap\ds<tag>_<n>.wav; the
 // mailbox probes it after each received-probe miss and plays the send sound.
 int  gAPDSKnown       = -1;
@@ -3004,6 +3302,11 @@ int  gAPTLPlace    = 0;
 int  gAPTLPlaceVal = 1;
 int  gAPTLDigit    = 0;
 int  gAPTLValue    = 0;
+
+void APDeathLinkFreeze()
+{
+    gAPDLVilFreezeUntil = xsGetTime() + trQuestVarGet("APDLCooldownS");
+}
 
 void APDeathLinkSignal(string kind = "")
 {
@@ -3047,12 +3350,31 @@ int APDeathLinkTownCenters()
     return (res.size());
 }
 
-int APDeathLinkUnitsLost()
+int[] APDeathLinkVillagers()
 {
     xsSetContextPlayer(1);
-    int lost = kbGetStatValueInt(1, cStatTypeUnitsLost);
+    int qid = kbUnitQueryCreate("APDLVillagers");
+    kbUnitQuerySetPlayerID(qid, 1);
+    kbUnitQuerySetUnitType(qid, kbGetUnitTypeID("AbstractVillager"));
+    kbUnitQuerySetState(qid, cUnitStateAlive);
+    kbUnitQueryExecute(qid);
+    int[] vils = kbUnitQueryGetResults(qid);
+    kbUnitQueryDestroy(qid);
+    qid = kbUnitQueryCreate("APDLFishing");
+    kbUnitQuerySetPlayerID(qid, 1);
+    kbUnitQuerySetUnitType(qid, kbGetUnitTypeID("AbstractFishingShip"));
+    kbUnitQuerySetState(qid, cUnitStateAlive);
+    kbUnitQueryExecute(qid);
+    int[] boats = kbUnitQueryGetResults(qid);
+    kbUnitQueryDestroy(qid);
     xsSetContextPlayer(12);
-    return (lost);
+    int nv = vils.size();
+    int nb = boats.size();
+    int[] all = new int(nv + nb, -1);
+    int i = 0;
+    for (i = 0; i < nv; i++) { all[i] = vils[i]; }
+    for (i = 0; i < nb; i++) { all[nv + i] = boats[i]; }
+    return (all);
 }
 
 // Called from APActivateScenarioStage2.  APTrapLinkOn comes from APInitItems.
@@ -3072,30 +3394,72 @@ void APDeathLinkStart()
     xsEnableRule("APDeathLinkPoll");
     xsEnableRule("APDeathLinkDefeat");
     xsEnableRule("APDeathLinkTownCenterWatch");
-    if (trQuestVarGet("APDeathLinkLoseUnits") > 0)
+    int needed = trQuestVarGet("APDeathLinkLoseUnits");
+    if (needed > 0)
     {
-        gAPDLUnitsLostBase = APDeathLinkUnitsLost();
-        gAPDLUnitsLostLast = gAPDLUnitsLostBase;
-        trQuestVarSet("APDLUnitsLostBase", gAPDLUnitsLostBase);
-        xsEnableRule("APDeathLinkUnitLossWatch");
+        gAPDLVilIds = APDeathLinkVillagers();
+        xsSetContextPlayer(1);
+        gAPDLVilStat = kbGetStatValueInt(1, cStatTypeUnitsLost);
+        xsSetContextPlayer(12);
+        gAPDLVilLost = 0;
+        gAPDLVilFreezeUntil = xsGetTime() + trQuestVarGet("APDLCooldownLeft");
+        trCounterAddGenericXS("APVillagersDL", "Villagers' Death Link", "", "", -1, 0, needed, false, true);
+        trCounterPersistent("APVillagersDL", true);
+        xsEnableRule("APDeathLinkVillagerWatch");
     }
 }
 
-rule APDeathLinkUnitLossWatch
+// A villager or fishing ship gone from the alive list counts when it is now
+// another player's (converted) or dead.  Deletes die too but don't raise the
+// Units Lost stat (measured 2026-12-17), so deaths count up to the stat's rise.
+rule APDeathLinkVillagerWatch
 minInterval 1
 inactive
 {
     if (trPlayerIsDefeated(1) == true) { xsDisableSelf(); return; }
-    int needed = trQuestVarGet("APDeathLinkLoseUnits");
-    int lost = APDeathLinkUnitsLost();
-    // A deleted unit lowers the stat; shift the base so a delete counts as 0.
-    if (lost < gAPDLUnitsLostLast) { gAPDLUnitsLostBase = gAPDLUnitsLostBase - (gAPDLUnitsLostLast - lost); }
-    gAPDLUnitsLostLast = lost;
-    trQuestVarSet("APDLUnitsLostBase", gAPDLUnitsLostBase);
-    if (lost - gAPDLUnitsLostBase < needed) { return; }
-    gAPDLUnitsLostBase = gAPDLUnitsLostBase + needed;
-    trQuestVarSet("APDLUnitsLostBase", gAPDLUnitsLostBase);
-    APDeathLinkSignal("UNITS");
+    int[] cur = APDeathLinkVillagers();
+    int n = gAPDLVilIds.size();
+    int m = cur.size();
+    int dead = 0;
+    int converted = 0;
+    int i = 0;
+    int j = 0;
+    xsSetContextPlayer(1);
+    int stat = kbGetStatValueInt(1, cStatTypeUnitsLost);
+    int id = -1;
+    bool found = false;
+    for (i = 0; i < n; i++)
+    {
+        id = gAPDLVilIds[i];
+        found = false;
+        for (j = 0; j < m; j++)
+        {
+            if (cur[j] == id) { found = true; break; }
+        }
+        if (found == false)
+        {
+            if (kbUnitGetIsIDValid(id, false) == false) { dead++; }
+            else if (kbUnitGetPlayerID(id) != 1) { converted++; }
+        }
+    }
+    xsSetContextPlayer(12);
+    int rise = stat - gAPDLVilStat;
+    if (rise < 0) { rise = 0; }
+    if (dead > rise) { dead = rise; }
+    gAPDLVilStat = stat;
+    gAPDLVilIds = cur;
+    int gained = dead + converted;
+    if (gained == 0) { return; }
+    if (xsGetTime() < gAPDLVilFreezeUntil) { return; }
+    gAPDLVilLost = gAPDLVilLost + gained;
+    if (gAPDLVilLost >= trQuestVarGet("APDeathLinkLoseUnits"))
+    {
+        gAPDLVilLost = 0;
+        APDeathLinkSignal("UNITS");
+        APDeathLinkFreeze();
+    }
+    trCounterSetManual("APVillagersDL", gAPDLVilLost);
+    trQuestVarSet("APDLVilLost", gAPDLVilLost);
 }
 
 rule APDeathLinkDefeat
@@ -3552,6 +3916,11 @@ runImmediately
     xsEnableRule("APRandGP2");
     xsEnableRule("APRandGP3");
     xsEnableRule("APRandGP4");
+    if (gAPScenarioId == 507)
+    {
+        trQuestVarSet("APNa7RocsOpen", 0);
+        xsEnableRule("APNa7OpenRocs");
+    }
     APForbidItemGatedUnits();
     APForbidWrongCivTempleUnits();
     if (gAPScenarioId == 601) { xsEnableRule("APRemoveGG1TownCenterOxCart"); }
@@ -4054,10 +4423,10 @@ runImmediately
         _dp++;
     }
 
-    // Give Player 12 full map vision for trap targeting via a Revealer unit.
-    // Each scenario editor should also have a Protounit Modify Data trigger
-    // increasing Revealer LOS to 1000 for Player 12.
-    trCreateRevealer(12, "APTrapRevealer", vector(0, 0, 0), 500.0, false);
+    // Give Player 12 full map vision for trap targeting via a Revealer unit: the
+    // game refuses a cast where player 12 can't see.  In the middle of the map, since
+    // 500 from a corner leaves the far corner of a map over 353 wide dark (FotT 11).
+    trCreateRevealer(12, "APTrapRevealer", xsVectorCreate(kbGetMapXSize() * 0.5, 0.0, kbGetMapZSize() * 0.5), 500.0, false);
     trPlayerTechTreeEnabledGodPowers(12, true);  // ensure P12 can invoke all powers
 
     // FotT 10 hides its allies 4-6 from P1 in On_Startup (trPlayerModifyLOS).
@@ -4814,7 +5183,7 @@ int APGetStartingAgeCount(int scenarioId = 0)
     if (scenarioId == 8) { return 1; }
     if (scenarioId == 9) { return 3; }
     if (scenarioId == 10) { return 0; }
-    if (scenarioId == 11) { return 0; }
+    if (scenarioId == 11) { return 1; }
     if (scenarioId == 12) { return 0; }
     if (scenarioId == 13) { return 2; }
     if (scenarioId == 14) { return 2; }
@@ -5329,10 +5698,12 @@ void APApplyHeroBoosts(int fromIndex = 9)
         trModifyProtounitAction("OdysseusSPC", "RangedAttack", 1, 10, 5.0, 0);
     }
 
-// Reginleif: Frost Strike (RangedAttack, Progressive ROF Freeze duration 3s, value 3)
+    // Reginleif: Frost Strike (RangedAttack, Progressive ROF Freeze: 45% slower per hit, stacks last 8s, full freeze 10s)
+    // Progressive freeze takes the freeze time in ms where other effects take a damage type.
+    // Stacks must run out before the freeze does, or the next hit refreezes the target at once.
     if (regFrostStrike == true)
     {
-        trProtounitActionSpecialEffect("Reginleif", "RangedAttack", 1, 18, "All", -1, 3.0, 3.0);
+        trProtounitActionSpecialEffect("Reginleif", "RangedAttack", 1, 18, "Unit", 10000, 8.0, 0.45);
     }
     // Reginleif: +1 Projectile (RangedAttack, NumProjectiles +1)
     if (regProjectile == true)
@@ -6017,6 +6388,31 @@ void APApplyUnitGates()
     if (gAPScenarioId == 12) { trForbidProtounit(1, "Roc"); }
 }
 
+// NA 7: Rocs stay forbidden (APForbidItemGatedUnits) until objective 1
+// "Survive" completes.  Its queued check (3917326) is the signal; Titan death
+// also queues objective 2 (3917327) over it.  Another check can overwrite the
+// queue in the same tick, so the MapObjective marker that the objective 2
+// trigger creates counts too.  That trigger also unforbids Rocs by itself,
+// hence the extra passes: they put the Heroic Myth Units gate back.
+int gAPNa7MarkerPasses = 0;
+rule APNa7OpenRocs
+minInterval 1
+inactive
+{
+    int checkId = trQuestVarGet("APQueuedCheckID");
+    xsSetContextPlayer(1);
+    int markers = kbUnitCount(kbGetUnitTypeID("MapObjective"), 1, cUnitStateAlive, true);
+    xsSetContextPlayer(12);
+    if ((checkId == 3917326) || (checkId == 3917327) || (markers > 0))
+    {
+        trQuestVarSet("APNa7RocsOpen", 1);
+    }
+    if (trQuestVarGet("APNa7RocsOpen") < 1) { return; }
+    APApplyUnitGates();
+    if (markers > 0) { gAPNa7MarkerPasses++; }
+    if (gAPNa7MarkerPasses >= 5) { xsDisableSelf(); }
+}
+
 // Classical / Heroic / Mythic base age tech of the civ being played.
 int APCivBaseAgeTech(int tier = 0)
 {
@@ -6650,6 +7046,7 @@ void APDeathLinkSoundDone(int eventID = -1)
         if (elapsed < 250) { gAPDLProbingSent = false; return; }
         gAPDSKnown++;
         trQuestVarSet("APDSKnown", gAPDSKnown);
+        APDeathLinkFreeze();
         trSoundPlayFN("campaign\\fott\\cinematics\\fott29_b\\explosion.mp3");
         gAPGongQuietUntil = xsGetTimeMS() + 8500;
         APDeathLinkProbe();
@@ -6663,6 +7060,7 @@ void APDeathLinkSoundDone(int eventID = -1)
     }
     gAPDLKnown++;
     trQuestVarSet("APDLKnown", gAPDLKnown);
+    APDeathLinkFreeze();
     APDeathLinkFire();
     APDeathLinkProbe();
 }

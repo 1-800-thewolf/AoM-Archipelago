@@ -94,8 +94,8 @@ Starting with the Greek block is the easiest."""
 class FinalScenarios(Choice):
     """What unlocks the Final scenario block (scenarios 31-32)?
 
-beat_75_percent_of_missions (recommended):
-Beat 75% of the scenarios in your seed (rounded up, not counting 31 and 32) to open the Final section.
+beat_70_percent_of_missions (recommended):
+Beat 70% of the scenarios in your seed (rounded to the nearest whole number, at least 1, not counting 31 and 32) to open the Final section.
 You may beat any combination of scenarios from any activated campaigns.
 
 always_open:
@@ -105,11 +105,12 @@ atlantis_key:
 The Atlantis Key is shuffled randomly into the item pool. Finding it anywhere opens the Final section."""
     internal_name = "final_scenarios"
     display_name = "Final Scenarios"
-    option_beat_75_percent_of_missions = 0
+    option_beat_70_percent_of_missions = 0
     option_always_open                 = 1
     option_atlantis_key                = 2
+    alias_beat_75_percent_of_missions  = 0
     alias_beat_x_scenarios             = 0
-    default = option_beat_75_percent_of_missions
+    default = option_beat_70_percent_of_missions
 
 
 class TotalMissions(Range):
@@ -138,6 +139,7 @@ class GemShop(Toggle):
     Access the Gem Shop the AoM AP Launcher window.
     Shop A is open from the start. More shops open after beating scenarios or spending gems.
     When total_missions is low, there are fewer shops, they have fewer buttons, and open sooner.
+    Later shops are the better deal: they give more items per Gem than earlier ones.
 
     When disabled: victories award items instead of Gems.
     """
@@ -223,6 +225,7 @@ Chiron:
   - Chiron Poison Arrow        (arrows apply a poison damage over time)
   - Chiron Crippling Fire      (arrows slow the target's attack rate significantly)
   - Chiron Shotgun Special     (special shot fires a ton of extra arrows)
+  - Chiron's Swimming Lessons  (Chiron can swim in water)
 
 Amanra:
   - Amanra Shockwave Jump      (leap attack sends targets flying)
@@ -265,7 +268,7 @@ class TrapPercentage(Range):
     display_name  = "Trap Percentage"
     range_start   = 0
     range_end     = 100
-    default       = 25
+    default       = 20
 
 class LocalFillerFrequency(Range):
     """
@@ -341,13 +344,22 @@ class AztecMajorGods(Toggle):
     default = 0
 
 
-class DisableDemeterFreyr(Toggle):
-    """Remove Demeter and Freyr from the random major god pool.
+class ShuffleDemeterFreyr(Toggle):
+    """Include Demeter and Freyr in the random major god pool. Turn this off to never play as them.
 
 Only applies when Random Major Gods is enabled."""
+    internal_name = "shuffle_demeter_freyr"
+    display_name  = "Shuffle Demeter and Freyr"
+    default = 1
+
+
+class DisableDemeterFreyr(Toggle):
+    """Old name for shuffle_demeter_freyr, kept so old YAMLs still work.
+True is the same as shuffle_demeter_freyr: false."""
     internal_name = "disable_demeter_freyr"
     display_name  = "Disable Demeter and Freyr"
     default = 0
+    visibility = Visibility.none
 
 
 # class MoreFrequentDLCGods(Toggle):
@@ -519,16 +531,20 @@ Only matters when Death Link is on. Being defeated still sends Death Link.
     display_name  = "Lose Town Center Sends Death Link"
 
 
-class LoseXUnits(Range):
-    """Losing this many units in a mission counts as a death and sends Death Link,
+class LoseXVillagersSendsDeathLink(Range):
+    """Losing this many villagers in a mission counts as a death and sends Death Link,
     then the count starts over. 0 turns this off.
+
+Every civilization's workers count (Gatherers, Dwarves, Laborers, Kuafu, ...), and fishing
+ships too. A villager counts when it is killed or converted; deleting one does not. Losses
+during the Death Link cooldown don't count. An in-game counter shows the progress.
 
 Only matters when Death Link is on.
 """
-    internal_name = "lose_x_units"
-    display_name  = "Lose X Units"
+    internal_name = "lose_x_villagers_sends_death_link"
+    display_name  = "Lose X Villagers Sends Death Link"
     range_start   = 0
-    range_end     = 300
+    range_end     = 50
     default       = 0
 
 
@@ -576,7 +592,8 @@ class AomOptions(PerGameCommonOptions):
     shuffle_chinese_major_gods:         ChineseMajorGods
     shuffle_japanese_major_gods:        JapaneseMajorGods
     shuffle_aztec_major_gods:           AztecMajorGods
-    disable_demeter_freyr:              DisableDemeterFreyr
+    shuffle_demeter_freyr:              ShuffleDemeterFreyr
+    disable_demeter_freyr:              DisableDemeterFreyr  # hidden; old YAMLs only
     # more_frequent_dlc_gods:           MoreFrequentDLCGods  # hidden from players; uncomment to re-expose
     hero_abilities:                     HeroAbilities
     local_filler_frequency:             LocalFillerFrequency
@@ -584,5 +601,5 @@ class AomOptions(PerGameCommonOptions):
     death_link:                         DeathLink
     restart_sends_death_link:           RestartSendsDeathLink
     lose_town_center_sends_death_link:  LoseTownCenterSendsDeathLink
-    lose_x_units:                       LoseXUnits
+    lose_x_villagers_sends_death_link:  LoseXVillagersSendsDeathLink
     trap_link:                          TrapLink

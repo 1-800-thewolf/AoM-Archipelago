@@ -535,9 +535,14 @@ MAILBOX_GAME_CHECK_S = 30.0   # how often game_loop checks whether AoM is still 
 # APDeathLinkSentAtLoad to play the send sound.
 DEATH_LINK_SOUND_MS        = 800
 DEATH_LINK_BACKFILL        = 8
-DEATH_LINK_COOLDOWN_S      = 60.0    # after any Death Link sent or received, none is sent or received
+DEATH_LINK_COOLDOWN_S      = 150.0   # after any Death Link sent or received, none is sent or received
 _DEATH_LINK_RE = re.compile(r"^dl(\d+)_(\d+)\.wav$", re.IGNORECASE)
 _LIVE_DL_RE    = re.compile(r"^ap_out_(\d+)_DL_(START|DEFEAT|TC|UNITS)_(\d+)_\d+_\d+\.trg$", re.IGNORECASE)
+# Trap reports (APTrapReport in archipelago.xs), kept for /logs:
+# ap_out_<tag>_TR_<mission ms>_<TRY|END|MISS>_<key>-<value>_....trg
+_LIVE_TRAP_RE       = re.compile(r"^ap_out_(\d+)_TR_(\d+)_(TRY|END|MISS)_(.+)\.trg$", re.IGNORECASE)
+TRAP_REPORTS_KEPT   = 120
+TRAP_REPORTS_FILE   = "ap_trap_reports.json"
 _STATE_DL_RE   = re.compile(r'trQuestVarSet\("APDeathLinkAtLoad", (\d+)\);')
 _DEATH_LINK_SENT_RE = re.compile(r"^ds(\d+)_(\d+)\.wav$", re.IGNORECASE)
 _STATE_DS_RE   = re.compile(r'trQuestVarSet\("APDeathLinkSentAtLoad", (\d+)\);')
@@ -636,7 +641,7 @@ class AoMGameContext:
     sent_checks: set[int] = field(default_factory=set)
     client_interface: object = None
     # Slot data cached on connect for state file logic
-    final_mode: int = -1           # 0=beat_75_percent_of_missions, 1=always_open, 2=atlantis_key
+    final_mode: int = -1           # 0=beat_70_percent_of_missions, 1=always_open, 2=atlantis_key
     x_scenarios_threshold: int = 0  # only used when final_mode == 0
     random_major_gods: bool = False
     god_assignments: dict = None         # scenario_id (int) → major_god int
@@ -717,6 +722,7 @@ class AoMGameContext:
     death_link_attempt: int = 0
     death_link_signals: list = field(default_factory=list)   # (kind, scenario), oldest first
     death_link_seen_files: set = field(default_factory=set)
+    trap_reports: list = field(default_factory=list)         # {"at": epoch s, "file": name}, oldest first
     # Trap Link (slot data trap_link).  trap_link_count = Trap Links received
     # under trap_link_tag; trap_link_types[n] = the trap type (0 = random)
     # of count n, for the digit files.
@@ -976,7 +982,7 @@ def generate_ap_ai_xs(ctx: AoMGameContext, mods_local_dir: Path) -> None:
 def _get_has_atlantis(ctx: AoMGameContext, received_set: set) -> int:
     """
     Returns 9004 if the player should have Atlantis access, 9000 otherwise.
-    In beat_75_percent_of_missions mode, derives access from the Victory locations in
+    In beat_70_percent_of_missions mode, derives access from the Victory locations in
     sent_checks | server_known_checks (the server's set covers victories
     another player's collect emptied) so the game state matches the UI
     without relying on AP event locations.
@@ -1192,6 +1198,10 @@ def write_aom_state(ctx: AoMGameContext) -> None:
     lines.append(f'    trQuestVarSet("APDeathLinkSentAtLoad", {death_link_sent_count(ctx)});')
     lines.append(f'    trQuestVarSet("APDeathLinkOn", {1 if ctx.death_link_on else 0});')
     lines.append(f'    trQuestVarSet("APDeathLinkLoseUnits", {int(ctx.death_link_lose_units)});')
+    _dl_last = max(ctx.death_link_sent_at, ctx.death_link_received_at)
+    _dl_left = max(0, int(DEATH_LINK_COOLDOWN_S - (time.monotonic() - _dl_last) + 0.999))
+    lines.append(f'    trQuestVarSet("APDLCooldownLeft", {_dl_left});')
+    lines.append(f'    trQuestVarSet("APDLCooldownS", {int(DEATH_LINK_COOLDOWN_S)});')
     lines.append(f'    trQuestVarSet("APTrapLinkAtLoad", {trap_link_count(ctx)});')
     lines.append(f'    trQuestVarSet("APTrapLinkOn", {1 if ctx.trap_link_on else 0});')
     lines.append(f'    trQuestVarSet("APDLPoolSize", {len(ctx.death_link_traps)});')
@@ -1414,14 +1424,16 @@ def write_aom_state(ctx: AoMGameContext) -> None:
             for unit in units:
                 techs = "".join(f', "{t}"' for t in _UNIT_ENABLE_TECHS.get(unit, ()))
                 lines.append(f'    APGateUnit({item_id}, "{unit}"{techs});')
-    # NA 7 (507) requires Rocs to complete: grant them once the played civ's
-    # Heroic Myth Units item is held (Rules.py gates NA 7 on the same item).
+    # NA 7 (507) requires Rocs to complete: grant them once objective 1 is done
+    # (APNa7RocsOpen, set by APNa7OpenRocs) and the played civ's Heroic Myth
+    # Units item is held (Rules.py gates NA 7 on the same item).
     na7_god = 5
     if ctx.random_major_gods and ctx.god_assignments:
         na7_god = ctx.god_assignments.get(507, 5)
     na7_item = _HEROIC_MYTH_ITEM_BY_CIV[_GOD_TO_CIV.get(na7_god, "Egyptian")]
     lines.append("    if (gAPScenarioId == 507)")
     lines.append("    {")
+    lines.append('        if (trQuestVarGet("APNa7RocsOpen") < 1) { trForbidProtounit(1, "Roc"); return; }')
     if na7_item in received_set:
         lines.append('        trUnforbidProtounit(1, "Roc");')
     else:
@@ -1588,6 +1600,8 @@ def write_aom_state(ctx: AoMGameContext) -> None:
     # APCountRelicCheck(id) is called from APProcessQueuedCheck in archipelago.xs.
     # ----------------------------------------------------------------
     from ..locations.Locations import aomLocationData as _all_locs, aomLocationType as _locType
+
+    # Build: APScenarioID (global_number) → (internal scenario.id, relic count)
     from ..items.Items import BASE_ID as _RELIC_BASE_ID
 
     # Build: APScenarioID (global_number) → (internal scenario.id, relic count)
@@ -1943,7 +1957,7 @@ def take_death_link_sends(ctx: AoMGameContext) -> list[str]:
                 continue
             cause = "lost a Town Center in"
         elif kind == "UNITS":
-            cause = f"lost {ctx.death_link_lose_units} units in"
+            cause = f"lost {ctx.death_link_lose_units} villagers in"
         if not cause:
             continue
         if death_link_cooling_down(ctx):
@@ -2215,6 +2229,7 @@ def start_new_session(ctx: AoMGameContext) -> str:
     ctx.locked_warning_campaigns = set()
     ctx.locked_warning_scenarios = set()
     ctx.trap_queue         = []
+    ctx.trap_reports       = []
     ctx.trap_ack_nonce     = 0
     ctx.traps_fired_this_scenario = 0
     ctx.purchased_slots    = set()
@@ -2233,9 +2248,23 @@ def save_trap_state(ctx: AoMGameContext) -> None:
         logger.warning(f"Failed to save trap state: {ex}")
 
 
-def load_trap_state(ctx: AoMGameContext) -> None:
-    """Load persisted trap_queue for the current session."""
+def save_trap_reports(ctx: AoMGameContext) -> None:
+    """Persist trap_reports, so /logs still has them after a client restart."""
     import json
+    try:
+        ctx.cache_folder.mkdir(parents=True, exist_ok=True)
+        (ctx.cache_folder / TRAP_REPORTS_FILE).write_text(json.dumps(ctx.trap_reports), encoding="utf-8")
+    except Exception as ex:
+        logger.warning(f"Failed to save trap reports: {ex}")
+
+
+def load_trap_state(ctx: AoMGameContext) -> None:
+    """Load persisted trap_queue and trap_reports for the current session."""
+    import json
+    try:
+        ctx.trap_reports = json.loads((ctx.cache_folder / TRAP_REPORTS_FILE).read_text(encoding="utf-8"))
+    except Exception:
+        ctx.trap_reports = []
     try:
         path = ctx.cache_folder / "ap_trap_state.json"
         if path.exists():
@@ -2736,9 +2765,19 @@ def read_live_checks(ctx: AoMGameContext) -> list[int]:
     now = time.time()
     tag = live_signal_tag(ctx)
     new_checks = []
+    new_reports = []
     for entry in entries:
         if not entry.name.lower().startswith(LIVE_SIGNAL_PREFIX):
             continue
+        t = _LIVE_TRAP_RE.match(entry.name)
+        if t and int(t.group(1)) == tag and entry.name not in ctx.death_link_seen_files:
+            ctx.death_link_seen_files.add(entry.name)
+            try:
+                at = entry.stat().st_mtime
+            except OSError:
+                at = now
+            if not any(r["file"] == entry.name for r in ctx.trap_reports):
+                new_reports.append({"at": at, "file": entry.name})
         d = _LIVE_DL_RE.match(entry.name)
         if d and int(d.group(1)) == tag and entry.name not in ctx.death_link_seen_files:
             ctx.death_link_seen_files.add(entry.name)
@@ -2758,6 +2797,10 @@ def read_live_checks(ctx: AoMGameContext) -> list[int]:
                     ctx.live_victory_seen = True
         _remove_settled_live_file(ctx, entry, now)
 
+    if new_reports:
+        ctx.trap_reports.extend(sorted(new_reports, key=lambda r: r["at"]))
+        del ctx.trap_reports[:-TRAP_REPORTS_KEPT]
+        save_trap_reports(ctx)
     if new_checks:
         save_sent_checks(ctx)
     return new_checks

@@ -55,7 +55,8 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple
+import math
+from typing import Mapping, NamedTuple
 
 from BaseClasses import CollectionState, Item, ItemClassification, LocationProgressType
 from worlds.generic.Rules import add_rule, forbid_item, set_rule
@@ -133,7 +134,7 @@ except (ImportError, AttributeError):
 def completion_event_name(scenario: aomScenarioData) -> str:
     """Name of the locked event item placed on a scenario's COMPLETION
     location.  Used as the key for `state.has(...)` checks elsewhere in
-    rules — e.g. `count_completed_scenarios`, beat_75_percent_of_missions final-mode rule."""
+    rules — e.g. `count_completed_scenarios`, beat_70_percent_of_missions final-mode rule."""
     return f"{scenario.region_name} Complete"
 
 
@@ -156,15 +157,15 @@ def entrance_name(source: str, target: str) -> str:
 
 def has_scenario_complete(state: CollectionState, player: int, scenario: aomScenarioData) -> bool:
     """True if the player has the locked completion event item for `scenario`.
-    Used by section rules (beat_75_percent_of_missions mode) and by gem shop tier gates."""
+    Used by section rules (beat_70_percent_of_missions mode) and by gem shop tier gates."""
     return state.has(completion_event_name(scenario), player)
 
 
 def count_completed_scenarios(state: CollectionState, player: int) -> int:
     """Total number of non-Final scenarios the player has completed.  Used by
-    the FinalScenarios=beat_75_percent_of_missions mode and by shop tier unlock gates.
+    the FinalScenarios=beat_70_percent_of_missions mode and by shop tier unlock gates.
     The Final section is excluded so completing FOTT_31/32 doesn't help
-    unlock the Final section in beat_75_percent_of_missions mode."""
+    unlock the Final section in beat_70_percent_of_missions mode."""
     non_final = [s for s in aomScenarioData if s.campaign.name != "FOTT_FINAL"]
     return sum(1 for s in non_final if has_scenario_complete(state, player, s))
 
@@ -179,7 +180,7 @@ def get_final_mode_value(world) -> int:
 
 
 def get_final_threshold(world) -> int:
-    """Return the completion threshold for FinalScenarios=beat_75_percent_of_missions mode."""
+    """Return the completion threshold for FinalScenarios=beat_70_percent_of_missions mode."""
     return int(world.final_threshold)
 
 
@@ -288,7 +289,7 @@ _SCENARIO_DATA: dict[int, tuple[int, int, float, bool, bool]] = {
     8:  (2, 2,   57.0,  False, False),  # reach Heroic (1 advancement); custom points
     9:  (4, 0,      0.0,  True,  False),  # always accessible
     10: (1, 0,      0.0,  True,  False),  # always accessible
-    11: (1, 0,      0.0,  True,  False),  # always accessible
+    11: (2, 0,      0.0,  True,  False),  # always accessible
     12: (1, 2,     9.0,  False, False),  # Archaic+Mythic -> reach Heroic (2 advancements); custom points
     13: (3, 0,      7.0,  False, False),  # custom: no age floor + points
     14: (3, 0,     9.0,  False, True),   # myth-only; custom: no age floor
@@ -1310,6 +1311,7 @@ _LOCATION_REQS: dict[aomLocationData, _LocReq] = {
     aomLocationData.FOTT_17_RELIC_9:  _FREE,
     aomLocationData.FOTT_17_RELIC_10: _FREE,
     # FotT 18 A Long Way From Home
+    aomLocationData.FOTT_18_OBJ_1:   _FREE,          # Reach the desert nomad camp.
     aomLocationData.FOTT_18_RELIC_1: _FREE,
     aomLocationData.FOTT_18_RELIC_2: _FREE,
     aomLocationData.FOTT_18_RELIC_3: _FREE,
@@ -1467,6 +1469,7 @@ def _make_location_rule(
     excluded_myth: frozenset = frozenset(),
     trap_percentage: int = 0,
     mw_factor: float = 1.0,
+    points_cap: float = math.inf,
 ):
     """Rule for one `_LOCATION_REQS` location.  Never stricter than the
     scenario rule: the reachable age counts the starting age, and any human,
@@ -1479,7 +1482,7 @@ def _make_location_rule(
     has_tc       = scenario_n not in _SCENARIO_NO_TC
     ctx          = build_score_ctx(scenario_n, god_civ, start_age_num,
                                    exclude_human=(scenario_n == 7))
-    points       = _trap_scaled_points(req.points, trap_percentage, mw_factor)
+    points       = min(_trap_scaled_points(req.points, trap_percentage, mw_factor), points_cap)
     age          = max(req.age, 1) if req.military and not req.either else req.age
     humans       = {} if is_myth_only else _HUMAN_UNITS.get(god_civ, {})
     myths        = _MYTH_ITEMS_BY_UNLOCK.get(god_civ, {})
@@ -1566,6 +1569,7 @@ def compute_scenarios_in_logic(
     multiworld_scale: float = 1.0,
     entry_ok_out: dict = None,
     wonder_route: bool = False,
+    points_caps: Mapping[int, float] = None,
 ) -> dict[int, bool]:
     """Replay gates 1-5 for every scenario without a multiworld and return
     `{global_number: in_logic}`.
@@ -1605,7 +1609,8 @@ def compute_scenarios_in_logic(
         if data is None:
             continue
         start_age_num, min_required_unlocks, points_needed, is_exempt, is_myth_only = data
-        points_needed = _trap_scaled_points(points_needed, trap_percentage, multiworld_scale)
+        points_needed = min(_trap_scaled_points(points_needed, trap_percentage, multiworld_scale),
+                            (points_caps or {}).get(n, math.inf))
 
         # Gate 1 — section / Final unlock.
         if not campaign_unlocked_by_id.get(scenario.campaign.id, False):
@@ -1686,6 +1691,7 @@ def compute_locations_in_logic(
     minor_god_assignments: dict = None,
     trap_percentage: int = 0,
     multiworld_scale: float = 1.0,
+    points_caps: Mapping[int, float] = None,
 ) -> dict[int, bool]:
     """`{location_id: in_logic}` for every `_LOCATION_REQS` location whose
     scenario passed gates 1-2 (`entry_ok`, from `compute_scenarios_in_logic`'s
@@ -1700,7 +1706,8 @@ def compute_locations_in_logic(
         god_id = god_assignments.get(n) or _VANILLA_GODS[n]
         excl   = _excluded_myth_items(minor_god_assignments.get(n, []))
         rule   = _make_location_rule(player, n, god_id, req, excl,
-                                     trap_percentage, multiworld_scale)
+                                     trap_percentage, multiworld_scale,
+                                     (points_caps or {}).get(n, math.inf))
         result[loc.id] = rule(state)
     return result
 
@@ -1755,7 +1762,7 @@ def set_section_rules(world) -> None:
     The four FotT sections gate on their Campaign item (Greek/Egyptian/Norse
     Scenarios, plus optional NewAtlantis and GoldenGift).  The Final section
     is gated by the FinalScenarios option (always_open / atlantis_key /
-    beat_75_percent_of_missions).
+    beat_70_percent_of_missions).
 
     Disabled campaigns are skipped — `regions/Regions.py` won't have created
     those entrances either.
@@ -1790,7 +1797,7 @@ def set_section_rules(world) -> None:
     if mode == FinalScenarios.option_always_open:
         _maybe_set(aomCampaignData.FOTT_FINAL, "Fall of the Trident: Final",
                    lambda state: True)
-    elif mode == FinalScenarios.option_beat_75_percent_of_missions:
+    elif mode == FinalScenarios.option_beat_70_percent_of_missions:
         required = get_final_threshold(world)
         _maybe_set(aomCampaignData.FOTT_FINAL, "Fall of the Trident: Final",
                    lambda state, r=required: count_completed_scenarios(state, player) >= r)
@@ -1830,6 +1837,7 @@ def set_scenario_age_and_point_rules(world) -> None:
     disabled_campaigns = getattr(world, "disabled_campaigns", set())
     trap_pct = int(getattr(world.options, "trap_percentage").value)
     mw_scale = float(getattr(world, "points_scale", 1.0))
+    points_caps = getattr(world, "points_caps", {})
     individual_logic = bool(world.options.individual_location_logic.value)
 
     section_names = {
@@ -1860,7 +1868,8 @@ def set_scenario_age_and_point_rules(world) -> None:
             continue
         n = scenario.global_number
         start_age_num, min_required_unlocks, points_needed, is_exempt, is_myth_only = _SCENARIO_DATA[n]
-        points_needed = _trap_scaled_points(points_needed, trap_pct, mw_scale)
+        points_needed = min(_trap_scaled_points(points_needed, trap_pct, mw_scale),
+                            points_caps.get(n, math.inf))
 
         god_id      = _get_scenario_god(world, n)
         vanilla_civ = _VANILLA_CIV[n]
@@ -1881,6 +1890,7 @@ def set_scenario_age_and_point_rules(world) -> None:
                 if req is not None:
                     add_rule(loc, _make_location_rule(
                         player, n, god_id, req, excl, trap_pct, mw_scale,
+                        points_caps.get(n, math.inf),
                     ))
             full_gated = [loc for loc in region.locations if loc.name not in loc_reqs]
 
@@ -2169,58 +2179,22 @@ def set_shop_rules(world) -> None:
             loc = multiworld.get_location(pi_name, player)
             set_rule(loc, lambda state, r=required: count_completed_scenarios(state, player) >= r)
 
-    # The Marsh shop (tier A) is always open and accessible early, so progression
-    # items must never appear there — players buy blind and could otherwise lock
-    # themselves out of required items. Useful items are still allowed.
-    marsh_item_ids = set(TIER_ITEM_IDS.get("A", []))
-
-    # Item classification per location:
-    #   - exactly 1 progression slot per non-Marsh shop (no restriction)
-    #   - Marsh shop: filler/useful/trap only (no progression)
-    #   - randomly excluded locations get no item_rule (filler/trap fills them via AP)
-    #   - ~half of the remaining non-excluded are filler-only
-    #   - the rest accept filler or useful (not progression)
+    # Item classification per location: the progression slots (none in Shop A,
+    # which is always open and bought blind) take anything; every other slot
+    # takes filler, useful or traps, never progression.
     prog_slots   = getattr(world, "shop_progression_slots", {})
-    filler_only  = getattr(world, "shop_filler_only", set())
 
     # Flatten the per-tier set of progression-allowed slot ids for membership checks.
     all_prog_slot_ids: set[int] = set()
     for _ids in prog_slots.values():
         all_prog_slot_ids.update(_ids)
 
-    # EXCLUDED shop slots are precomputed in `aomWorld.generate_early()` and
-    # stored on `world.shop_excluded_ids` so `create_items` can use the exact
-    # count when sizing the useful pool (EXCLUDED slots accept only
-    # filler/trap, never useful).  Fall back to an empty set on older worlds.
-    excluded_ids = set(getattr(world, "shop_excluded_ids", set()))
-
     for loc_id in world.shop_active_item_ids:
         name = location_id_to_name.get(loc_id)
         if not name:
             continue
         loc = multiworld.get_location(name, player)
-        is_marsh = loc_id in marsh_item_ids
-        # Marsh shop slots are never progression — skip the prog_slot exception
-        is_prog_slot = (not is_marsh) and (loc_id in all_prog_slot_ids)
-        if is_prog_slot:
-            pass  # no restriction on non-Marsh progression slots
-        elif loc_id in excluded_ids:
-            loc.progress_type = LocationProgressType.EXCLUDED  # filled with filler/trap
-        elif is_marsh:
-            # Marsh shop: useful/filler/trap but never progression
-            loc.item_rule = lambda item: item.classification in (
-                ItemClassification.filler, ItemClassification.useful, ItemClassification.trap
-            )
-        elif loc_id in filler_only:
-            # progress_type=EXCLUDED tells AP's fill to prefer filler items
-            # here before placing them in unrestricted slots, which prevents
-            # filler from crowding out useful items in useful-capable slots.
-            # item_rule still hard-enforces filler/trap only.
-            loc.progress_type = LocationProgressType.EXCLUDED
-            loc.item_rule = lambda item: item.classification in (
-                ItemClassification.filler, ItemClassification.trap
-            )
-        else:
+        if loc_id not in all_prog_slot_ids:
             loc.item_rule = lambda item: item.classification in (
                 ItemClassification.filler, ItemClassification.useful, ItemClassification.trap
             )

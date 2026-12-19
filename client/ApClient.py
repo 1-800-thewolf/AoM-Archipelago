@@ -59,7 +59,7 @@ import tkinter
 import tkinter.filedialog
 import tkinter.messagebox
 from CommonClient import ClientCommandProcessor, CommonContext, get_base_parser, server_loop
-from NetUtils import ClientStatus, NetworkItem
+from NetUtils import ClientStatus, NetworkItem, SlotType
 
 from ..items.Items import aomItemData
 from .ApGui import AoMManager
@@ -213,6 +213,38 @@ def _save_user_folder(folder: str) -> None:
             json.dump({"user_folder": folder}, f, indent=2)
     except Exception as e:
         print(f"Warning: could not save config: {e}")
+
+
+# Kept apart from AOMR_CONFIG_FILE, which /fix_aom_folder deletes and
+# _save_user_folder overwrites whole.
+AOMR_PREFS_FILE = "aomr_client_prefs.json"
+
+
+def _load_auto_launch() -> bool:
+    try:
+        path = Utils.user_path(AOMR_PREFS_FILE)
+        if os.path.exists(path):
+            with open(path) as f:
+                return bool(json.load(f).get("auto_launch", True))
+    except Exception:
+        pass
+    return True
+
+
+def _save_auto_launch(enabled: bool) -> bool:
+    try:
+        path = Utils.user_path(AOMR_PREFS_FILE)
+        prefs = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                prefs = json.load(f)
+        prefs["auto_launch"] = enabled
+        with open(path, "w") as f:
+            json.dump(prefs, f, indent=2)
+        return True
+    except Exception as e:
+        logger.warning(f"Could not save auto-launch setting: {e}")
+        return False
 
 
 # Subdirectories AoMR creates inside every per-user (Steam-ID) folder.
@@ -883,9 +915,74 @@ def _autodetect_user_folders() -> list:
     # numeric-named folder exists, restrict to those so detection is not
     # derailed by other siblings the game may create next to it.
     numeric = [c for c in candidates if Path(c).name.isdigit()]
+    if len(numeric) > 1:
+        active = {os.path.normcase(f) for f in
+                  (_aomr_active_user_folder(b) for b in {Path(c).parent for c in numeric}) if f}
+        chosen = [c for c in numeric if os.path.normcase(c) in active]
+        if len(chosen) == 1:
+            return chosen
     if numeric:
         return numeric
     return candidates
+
+
+def _mythlog_path(base: Path) -> Path:
+    return resolve_ci(base, "temp", "Logs", "MythLog.txt")
+
+
+def _aomr_active_user_folder(base: Path) -> str:
+    """The per-user folder under `base` that AoM ran from on its latest launch,
+    named by the `Mod Status File Path:` line of MythLog.txt (in the shared
+    temp folder, so readable whichever account folder is saved).  Only the
+    folder name is taken from the log: under Proton the logged path is a Wine
+    path.  "" when the log or the line is missing."""
+    import re
+    try:
+        text = _mythlog_path(base).read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    m = re.search(r"Mod Status File Path:\s*(.+?)[\\/]+mods[\\/]+myth-mod-status\.json", text, re.IGNORECASE)
+    if not m:
+        return ""
+    name = re.split(r"[\\/]", m.group(1).strip())[-1]
+    folder = str(resolve_ci(base, name))
+    return folder if name and _looks_like_aomr_folder(folder) else ""
+
+
+def _copy_missing_tree(src: Path, dst: Path) -> None:
+    """Copy every file of `src` that `dst` does not have yet."""
+    import shutil
+    for path in src.rglob("*"):
+        if not path.is_file():
+            continue
+        target = dst / path.relative_to(src)
+        if target.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+
+
+def _heal_user_folder(folder: str) -> str:
+    """When the saved user folder is not the account folder AoM last ran from
+    (two Steam/Xbox account folders, and the other one got picked), switch to
+    the one AoM uses: carry the client's cache over, save it, return it.
+    Returns `folder` unchanged when it is right or AoM's choice is unknown."""
+    if not folder:
+        return folder
+    active = _aomr_active_user_folder(Path(folder).parent)
+    if not active or os.path.normcase(active) == os.path.normcase(folder):
+        return folder
+    from .GameClient import CACHE_DIR_NAME
+    old_cache = resolve_ci(folder, CACHE_DIR_NAME)
+    if old_cache.is_dir():
+        try:
+            _copy_missing_tree(old_cache, Path(active) / CACHE_DIR_NAME)
+        except OSError as ex:
+            logger.warning(f"Could not copy the client's cache from {old_cache} to {active}: {ex}")
+    _save_user_folder(active)
+    logger.info(f"Age of Mythology runs from the user folder {active}, not {folder}. "
+                f"The client switched to it and installs its files there.")
+    return active
 
 
 def _confirm_detected_folder(folder: str) -> bool:
@@ -960,7 +1057,7 @@ def _get_atlantis_status(ctx: "AoMContext") -> tuple[str, bool]:
         return ("Atlantis open", True)
 
     if final_mode == 0 and threshold is not None:
-        # beat_75_percent_of_missions mode — no key item; Final section opens on completion count
+        # beat_70_percent_of_missions mode — no key item; Final section opens on completion count
         beaten = _count_beaten_scenarios(ctx)
         if beaten >= threshold:
             return ("Atlantis open", True)
@@ -1079,6 +1176,61 @@ def _own_location_hints(ctx: "AoMContext") -> dict:
     return out
 
 
+_USEFUL_COPIES: dict = {}
+
+
+def _useful_copies(item_id: int = 0):
+    """How many copies of one of our items do anything in game (None = every
+    copy adds more), read off how archipelago.xs applies each kind."""
+    if not _USEFUL_COPIES:
+        from ..items import Items as I
+        once = (I.Victory, I.Campaign, I.FinalUnlock, I.ScenarioKey, I.KeyRing,
+                I.TitanAgeUnlock, I.HeroSpecialEffect, I.HeroActionBoost,
+                I.ArkantosHousing, I.ChironSwimmingLessons, I.StartingEconomyTech,
+                I.StartingMilitaryTech, I.StartingDockTech, I.StartingBuildingsTech)
+        flag_relic_effects = {"pop", "gold_cost", "wood_cost", "favor_cost",
+                              "food_cost", "build_speed"}
+        for it in I.aomItemData:
+            t = it.type
+            if isinstance(t, once) or "UnitUnlock" in type(t).__name__:
+                cap = 1
+            elif isinstance(t, I.RelicEffect) and t.effect_id in flag_relic_effects:
+                cap = 1
+            elif isinstance(t, I.AgeUnlock):
+                cap = 4
+            elif isinstance(t, I.ProgressiveWonder):
+                cap = 6
+            elif isinstance(t, I.ProgressiveShopInfo):
+                cap = 4
+            else:
+                cap = None
+            _USEFUL_COPIES[it.id] = cap
+    return _USEFUL_COPIES.get(item_id)
+
+
+def _spent_locations(ctx: "AoMContext") -> set:
+    """Unchecked locations whose item no longer does anything: its owner has
+    reached their goal, or it is one of our own items we already hold every
+    useful copy of (e.g. one an admin /send gave us early)."""
+    loc_items = getattr(ctx, "_loc_items", None) or {}
+    if not loc_items:
+        return set()
+    stored = getattr(ctx, "stored_data", None) or {}
+    goaled = {int(k.rsplit("_", 1)[1]) for k, v in stored.items()
+              if k.startswith(f"_read_client_status_{ctx.team}_") and v == ClientStatus.CLIENT_GOAL}
+    from collections import Counter
+    have = Counter(ctx.game_ctx.received_items)
+    spent = set()
+    for lid, (iid, player) in loc_items.items():
+        if player in goaled:
+            spent.add(lid)
+        elif player == ctx.slot:
+            cap = _useful_copies(iid)
+            if cap is not None and have[iid] >= cap:
+                spent.add(lid)
+    return spent
+
+
 def _update_atlantis_ui(ctx: "AoMContext") -> None:
     """Push the current Atlantis and shop status to the UI labels if the UI is ready."""
     if not (hasattr(ctx, "ui") and ctx.ui and hasattr(ctx.ui, "update_atlantis_status")):
@@ -1169,6 +1321,7 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
         #                     automatically excluded from the count without needing to mirror
         #                     every generation-side option in the client.
         _display_checks = ctx.game_ctx.sent_checks | ctx.game_ctx.server_known_checks
+        _spent          = _spent_locations(ctx)
         _pool_loc_ids   = ctx.missing_locations | ctx.checked_locations
         from ..locations.Locations import SCENARIO_TO_LOCATIONS, VICTORY_BONUS_IDS, CHECK_BONUS_IDS, aomLocationType
         from ..locations.Scenarios import aomScenarioData
@@ -1204,6 +1357,7 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
                 trap_percentage=int(getattr(ctx.game_ctx, "trap_percentage", 0)),
                 excluded_scenario_numbers=getattr(ctx.game_ctx, "excluded_scenarios", set()),
                 multiworld_scale=float(getattr(ctx.game_ctx, "points_scale", 1.0)),
+                points_caps=getattr(ctx.game_ctx, "points_caps", {}),
                 entry_ok_out=entry_ok,
                 wonder_route=bool(getattr(ctx.game_ctx, "wonder_route", False)),
             )
@@ -1217,6 +1371,7 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
                     ),
                     trap_percentage=int(getattr(ctx.game_ctx, "trap_percentage", 0)),
                     multiworld_scale=float(getattr(ctx.game_ctx, "points_scale", 1.0)),
+                    points_caps=getattr(ctx.game_ctx, "points_caps", {}),
                 )
         except Exception as _ex:
             import logging
@@ -1241,27 +1396,31 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
                 continue
             rows = []
             for l in pool_locs:
-                if l.id in _display_checks:
-                    st = "found"
-                elif not entry_ok.get(sid, False):
-                    st = "red"
+                # A Victory still counts toward the Atlantis / Final gates, so
+                # it stays open even when its item is spent.
+                if not entry_ok.get(sid, False):
+                    open_st = "red"
                 elif location_in_logic.get(l.id, scenario_in_logic.get(sid, False)):
-                    st = "green"
+                    open_st = "green"
                 else:
-                    st = "yellow"
+                    open_st = "yellow"
+                if l.id in _display_checks or (l.id in _spent and l.type != aomLocationType.VICTORY):
+                    st = "found"
+                else:
+                    st = open_st
                 rows.append((l.location_name, _kind_letter[_kind_order[l.type]], st,
                              loc_hints.get(l.id)))
                 for k, bid in enumerate(CHECK_BONUS_IDS.get(l.id, ()), start=1):
                     if bid in _pool_loc_ids:
                         rows.append((f"{l.location_name} (Bonus {k})",
                                      _kind_letter[_kind_order[l.type]],
-                                     "found" if bid in _display_checks else st,
+                                     "found" if bid in _display_checks or bid in _spent else open_st,
                                      loc_hints.get(bid)))
                 if l.type == aomLocationType.VICTORY:
                     for k, bid in enumerate(VICTORY_BONUS_IDS.get(scenario, ()), start=1):
                         if bid in _pool_loc_ids:
                             rows.append((f"Victory Bonus {k}", "V",
-                                         "found" if bid in _display_checks else st,
+                                         "found" if bid in _display_checks or bid in _spent else open_st,
                                          loc_hints.get(bid)))
             scenario_checks[sid] = rows
 
@@ -1339,7 +1498,7 @@ def _update_atlantis_ui(ctx: "AoMContext") -> None:
 def _format_progress(ctx: "AoMContext") -> str:
 
     """
-    Returns a human-readable progress string for beat_75_percent_of_missions mode.
+    Returns a human-readable progress string for beat_70_percent_of_missions mode.
     Returns an empty string if the mode is not active.
     """
     threshold = getattr(ctx, "_x_scenarios_threshold", None)
@@ -1365,7 +1524,31 @@ class AoMCommandProcessor(ClientCommandProcessor):
         if progress:
             self.output(progress)
         elif getattr(ctx, "_x_scenarios_threshold", None) is None:
-            self.output("Final section mode: not beat_75_percent_of_missions (no progress tracking)")
+            self.output("Final section mode: not beat_70_percent_of_missions (no progress tracking)")
+        self.output(f"Auto-launch AoM on connect: {'on' if _load_auto_launch() else 'off'}")
+
+    def _cmd_auto_launch(self, setting: str = "") -> None:
+        """Turn opening AoM: Retold on connect on or off: /auto_launch off.
+        The setting is remembered for future sessions. With no argument, shows
+        the current setting."""
+        current = _load_auto_launch()
+        choice = setting.strip().lower()
+        if not choice:
+            self.output(f"Auto-launch is {'on' if current else 'off'}. Use /auto_launch on or /auto_launch off.")
+            return
+        if choice not in ("on", "off"):
+            self.output("Use /auto_launch on or /auto_launch off.")
+            return
+        enabled = choice == "on"
+        if not _save_auto_launch(enabled):
+            self.output("Could not save the setting — see the log for details.")
+            return
+        if enabled:
+            self.output("Auto-launch on: AoM: Retold opens when you connect.")
+        else:
+            self.output("Auto-launch off: AoM: Retold will not open when you connect. Remembered for future sessions.")
+        if self.ctx._auto_launched:
+            self.output("This session already connected, so the change applies from the next session.")
 
     def _gate_entries(self):
         """Enumerate this slot's scenario-gate items.
@@ -2351,6 +2534,8 @@ class AoMContext(CommonContext):
         self._aomr_restart_at: Optional[float] = None
         # Bounce times of our own Trap Links, so the server's echo is ignored.
         self._trap_link_sent: set = set()
+        # (seed, slot) -> location ids asked for by mission hint purchases.
+        self._requested_hints: dict[tuple, set[int]] = {}
         # One auto-launch of the game per client session, on first slot connect.
         self._auto_launched = False
         # Set from the Connected packet; see _report_goal_if_earned.
@@ -2464,7 +2649,8 @@ class AoMContext(CommonContext):
             self._on_server_checked(args["checked_locations"])
         if cmd in ("Retrieved", "SetReply"):
             key = f"_read_hints_{self.team}_{self.slot}"
-            if key in args.get("keys", {}) or args.get("key") == key:
+            changed = list(args.get("keys", {})) + [args.get("key") or ""]
+            if key in changed or any(k.startswith("_read_client_status_") for k in changed):
                 _update_atlantis_ui(self)
 
     def _on_server_checked(self, locations: list) -> None:
@@ -2499,6 +2685,8 @@ class AoMContext(CommonContext):
                 logger.warning(f"Unreadable LocationInfo entry {raw!r}: {ex}")
                 continue
             own = player == self.slot
+            if loc_id in self.missing_locations or loc_id in self.checked_locations:
+                self._loc_items[loc_id] = (item_id, player)
             text = sent_check_text(name, owner, flags, own)
             if self.game_ctx.sent_texts.get(loc_id) != text:
                 self.game_ctx.sent_texts[loc_id] = text
@@ -2510,11 +2698,13 @@ class AoMContext(CommonContext):
                 write_aom_state(self.game_ctx)
             except Exception as ex:
                 logger.warning(f"Failed to rewrite aom_state.xs after LocationInfo: {ex}")
+            _update_atlantis_ui(self)
 
     def _on_connected(self, args: dict) -> None:
         slot_data = args.get("slot_data", {})
         # Kept verbatim for /logs (slot_data.json in the debug bundle).
         self._raw_slot_data = dict(slot_data)
+        self.game_ctx.user_folder = _heal_user_folder(self.game_ctx.user_folder)
 
         # Populate cache identity fields FIRST — cache_folder is derived from these,
         # and all disk state (sent_checks, shop state, trap state) is loaded from it.
@@ -2538,6 +2728,7 @@ class AoMContext(CommonContext):
         self.game_ctx.player_names        = {int(k): str(v) for k, v in self.player_names.items()}
         self.game_ctx.sent_checks          = set()
         self.game_ctx.server_known_checks  = set()
+        self._loc_items                    = {}
         self.game_ctx.locked_warning_campaigns = set()
         self.game_ctx.locked_warning_scenarios = set()
         self.game_ctx.trap_queue           = []
@@ -2651,7 +2842,7 @@ class AoMContext(CommonContext):
         self.game_ctx.death_link_on = bool(slot_data.get("death_link", False))
         self.game_ctx.restart_sends_death_link = bool(slot_data.get("restart_sends_death_link", True))
         self.game_ctx.tc_loss_sends_death_link = bool(slot_data.get("lose_town_center_sends_death_link", True))
-        self.game_ctx.death_link_lose_units = int(slot_data.get("lose_x_units", 0))
+        self.game_ctx.death_link_lose_units = int(slot_data.get("lose_x_villagers_sends_death_link", 0))
         self.game_ctx.death_link_traps = [int(t) for t in slot_data.get("death_link_traps", [])]
         if "trap_link_traps" in slot_data:
             self.game_ctx.trap_link_traps = [int(t) for t in slot_data["trap_link_traps"]]
@@ -2667,6 +2858,8 @@ class AoMContext(CommonContext):
         self.game_ctx.trap_link_on = bool(slot_data.get("trap_link", False))
         Utils.async_start(self.update_trap_link(self.game_ctx.trap_link_on))
         self.game_ctx.points_scale = float(slot_data.get("points_scale", 1.0))
+        self.game_ctx.points_caps = {int(n): float(c) for n, c in
+                                     slot_data.get("points_caps", {}).items()}
         self.game_ctx.individual_location_logic = bool(slot_data.get("individual_location_logic", False))
         self.game_ctx.wonder_route = bool(slot_data.get("wonder_route", False))
         if self.game_ctx.wonder_route:
@@ -2697,6 +2890,11 @@ class AoMContext(CommonContext):
         self.game_ctx.god_power_assignments = (
             {int(k): list(v) for k, v in raw_gp.items()} if raw_gp else {}
         )
+        try:
+            from .. import _replace_banned_god_powers
+            _replace_banned_god_powers(self.game_ctx.god_power_assignments, self.game_ctx.ap_seed)
+        except ImportError:
+            pass
         self.game_ctx.gem_shop_enabled      = bool(slot_data.get("gem_shop", True))
         self.game_ctx.known_gem_victories   = {int(x) for x in slot_data.get("known_gem_victories", [])}
         self.game_ctx.relicsanity_enabled   = bool(slot_data.get("relicsanity", False))
@@ -2766,16 +2964,8 @@ class AoMContext(CommonContext):
             and ("_ITEM_" not in s or s in self.game_ctx.shop_obelisk_assignments)
         ]
         _update_atlantis_ui(self)
-        # Install trigger files from apworld bundle to user's trigger folder
-        _install_trigger_files(self.game_ctx.user_folder)
-        # Ensure user.cfg has the required lines for AI echo to function
-        _ensure_user_cfg(self.game_ctx.user_folder)
-        _remove_ap_ai_from_install_dirs()
-        _sync_mod_mirror(self.game_ctx.user_folder)
-        for problem in _mod_version_problems(self.game_ctx.user_folder):
-            logger.warning(f"Archipelago: {problem}")
+        self._install_user_folder_files()
         from .GameClient import write_campaign_status
-        self._refresh_local_mod_dirs()
         if not self.game_ctx.local_mod_dirs:
             logger.info(
                 "Until AoM restarts, items that arrive during a mission take effect only after you restart that "
@@ -2796,6 +2986,10 @@ class AoMContext(CommonContext):
             asyncio.create_task(
                 self.send_msgs([{"cmd": "LocationScouts", "locations": missing, "create_as_hint": 0}])
             )
+        # Every player's goal status, so locations holding items for someone
+        # already done grey out in the Scenarios tab (answered via stored_data).
+        self.set_notify(*(f"_read_client_status_{self.team}_{s}"
+                          for s, info in self.slot_info.items() if info.type == SlotType.player))
 
         # Start each connection with a fresh AI output log so AP_CHECK lines
         # from previous worlds cannot be replayed into the new session.
@@ -2831,7 +3025,9 @@ class AoMContext(CommonContext):
         # already running.
         if not self._auto_launched:
             self._auto_launched = True
-            if _is_aomr_running():
+            if not _load_auto_launch():
+                logger.info("Auto-launch is off — start AoM: Retold yourself. /auto_launch on turns it back on.")
+            elif _is_aomr_running():
                 logger.info("AoM: Retold is already running — skipping auto-launch.")
             elif _launch_aomr_via_steam():
                 logger.info("Launching AoM: Retold via Steam...")
@@ -3039,7 +3235,8 @@ class AoMContext(CommonContext):
 
     def send_mission_hints(self, missions_range: tuple) -> None:
         """
-        Scout all unchecked locations in a random set of unbeaten scenarios.
+        Scout all unchecked, unhinted locations in a random set of unbeaten
+        scenarios, skipping scenarios with nothing left to hint.
         missions_range: (min, max) number of missions to hint.
 
         Candidate missions are drawn from the entire scenario table
@@ -3062,6 +3259,12 @@ class AoMContext(CommonContext):
         # the server to drop the connection.
         valid_loc_ids = self.missing_locations | self.checked_locations
 
+        # The server's hint list lags a purchase by a round trip, so hints
+        # requested this session count too (two buttons bought back to back).
+        slot_key = (self.game_ctx.ap_seed, self.slot)
+        requested = self._requested_hints.setdefault(slot_key, set())
+        hinted = requested | set(_own_location_hints(self))
+
         unbeaten = []
         for scenario in aomScenarioData:
             vic_loc = next((l for l in SCENARIO_TO_LOCATIONS.get(scenario, [])
@@ -3069,19 +3272,21 @@ class AoMContext(CommonContext):
             if vic_loc is None or vic_loc.id not in valid_loc_ids:
                 continue
             if vic_loc.id not in self.game_ctx.sent_checks:
-                # Find unchecked objective + relic locations for this scenario,
+                # Find unhinted objective + relic locations for this scenario,
                 # filtered to those present in the player's pool.  Relic ids are
                 # only in valid_loc_ids when relicsanity is on, so they're
                 # naturally excluded otherwise.
                 unchecked = [l.id for l in SCENARIO_TO_LOCATIONS.get(scenario, [])
                              if l.type in (aomLocationType.OBJECTIVE, aomLocationType.RELIC, aomLocationType.OPTIONAL_OBJECTIVE)
                              and l.id in valid_loc_ids
+                             and l.id not in hinted
+                             and l.id not in self.game_ctx.server_known_checks
                              and l.id not in self.game_ctx.sent_checks]
                 if unchecked:
                     unbeaten.append((scenario.global_number, unchecked))
 
         if not unbeaten:
-            logger.info("No hintable mission locations available.")
+            logger.info("Every unbeaten mission is already hinted.")
             return
 
         count    = random.randint(missions_range[0], missions_range[1])
@@ -3090,6 +3295,7 @@ class AoMContext(CommonContext):
 
         if not hint_ids:
             return
+        requested.update(hint_ids)
 
         async def _do_scout(ids: list[int], mission_nums: list[int]) -> None:
             try:
@@ -3104,6 +3310,7 @@ class AoMContext(CommonContext):
                     f"{', '.join(str(m) for m in mission_nums)}"
                 )
             except Exception as ex:
+                requested.difference_update(ids)
                 logger.error(f"Failed to send hint LocationScouts: {ex}")
 
         mission_nums = [n for n, _ in chosen]
@@ -3125,7 +3332,7 @@ class AoMContext(CommonContext):
             # Completion locations have local_id=1 (victory=0), so completion_id
             # is always victory_id + 1. This grants the FOTT_N Complete event
             # item in the player's AP state, which is required for:
-            #   - beat_75_percent_of_missions final section completion-count gate
+            #   - beat_70_percent_of_missions final section completion-count gate
             #   - always_open / atlantis_key final section tracking
             completion_id = location_id + 1
             locations_to_send.append(completion_id)
@@ -3254,6 +3461,34 @@ class AoMContext(CommonContext):
             )
             logger.info("AoMR game loop started.")
 
+    def _install_user_folder_files(self) -> None:
+        folder = self.game_ctx.user_folder
+        _install_trigger_files(folder)
+        # Ensure user.cfg has the required lines for AI echo to function
+        _ensure_user_cfg(folder)
+        _remove_ap_ai_from_install_dirs()
+        _sync_mod_mirror(folder)
+        for problem in _mod_version_problems(folder):
+            logger.warning(f"Archipelago: {problem}")
+        self._refresh_local_mod_dirs()
+
+    def _heal_user_folder_now(self) -> None:
+        """AoM started from another account folder than the client uses: switch
+        to it mid-session and install this session's files there."""
+        old = self.game_ctx.user_folder
+        new = _heal_user_folder(old)
+        if new == old:
+            return
+        self.game_ctx.user_folder = new
+        if self.game_ctx.slot < 0:
+            return
+        from .GameClient import write_aom_state, write_campaign_status
+        self._install_user_folder_files()
+        write_campaign_status(self.game_ctx)
+        generate_ap_ai_xs(self.game_ctx, _resolve_mods_local_dir(new))
+        write_aom_state(self.game_ctx)
+        logger.info("If a mission is open now, restart it so it loads the Archipelago files.")
+
     def _refresh_local_mod_dirs(self) -> None:
         from .GameClient import MAILBOX_SOUND_SUBDIR
         self.game_ctx.local_mod_dirs = _local_ap_mod_dirs(self.game_ctx.user_folder)
@@ -3271,16 +3506,29 @@ class AoMContext(CommonContext):
         import time
         from .GameClient import write_campaign_status
         loop = asyncio.get_running_loop()
-        user_folder = self.game_ctx.user_folder
         was_running = None
         offered = False
         next_offer_check = 0.0
         source_at_launch = None
+        launch_seen_at = None
         while self.game_ctx.running:
             await asyncio.sleep(5.0)
             running = await loop.run_in_executor(None, aomr_running)
             if running is None:
                 continue
+            if running and was_running is not True:
+                launch_seen_at = time.time()
+            if running and launch_seen_at is not None:
+                # MythLog.txt is rewritten at launch: once it is newer than
+                # the launch, it names the account folder AoM runs from.
+                try:
+                    fresh = _mythlog_path(Path(self.game_ctx.user_folder).parent).stat().st_mtime >= launch_seen_at - 10
+                except OSError:
+                    fresh = False
+                if fresh:
+                    launch_seen_at = None
+                    self._heal_user_folder_now()
+            user_folder = self.game_ctx.user_folder
             if running is False:
                 if was_running is not False:
                     result = await loop.run_in_executor(None, _sync_mod_mirror, user_folder)
@@ -3360,6 +3608,7 @@ def main(
     if _is_aomr_install_dir(user_folder):
         # Saved by an older client that accepted the install dir; re-detect.
         user_folder = ""
+    user_folder = _heal_user_folder(user_folder)
     if not user_folder:
         detected = _autodetect_user_folders()
         if len(detected) == 1 and _confirm_detected_folder(detected[0]):

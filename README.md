@@ -130,7 +130,7 @@ To generate a multiworld, each player needs a YAML configuration file. Generate 
 
 Key options to consider:
 - `starting_scenarios` — which civilization to begin with (greek is recommended for the first time)
-- `final_scenarios` — what unlocks the last two missions (beat_75_percent_of_missions is recommended: beat 75% of your seed's missions, rounded up)
+- `final_scenarios` — what unlocks the last two missions (beat_70_percent_of_missions is recommended: beat 70% of your seed's missions, rounded to the nearest whole number)
 - `total_missions` — the most missions in your seed (32 is always added). Turn on many campaigns and keep this low for a short seed with variety.
 - `hero_abilities` — include hero special ability items in the pool (recommended: true). The randomizer is much harder with this turned off.
 

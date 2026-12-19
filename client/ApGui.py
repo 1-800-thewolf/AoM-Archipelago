@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from kivy.animation import Animation
 from kivy.clock import Clock
-from kivy.graphics import (Color, Ellipse, Line, Rectangle, RoundedRectangle, StencilPop,
+from kivy.graphics import (Color, Ellipse, InstructionGroup, Line, Rectangle, RoundedRectangle, StencilPop,
                            StencilPush, StencilUnUse, StencilUse, Triangle)
 from kivy.metrics import dp
 from kivy.properties import NumericProperty
@@ -45,6 +45,23 @@ def _hex_rgba(h: str, a: float = 1.0) -> tuple:
     """Convert '#RRGGBB' / 'RRGGBB' to a Kivy (r,g,b,a) tuple in 0..1."""
     h = h.lstrip("#")
     return (int(h[0:2], 16)/255.0, int(h[2:4], 16)/255.0, int(h[4:6], 16)/255.0, a)
+
+
+def _sync_slashes(group, x, y, w, h, spacing, width) -> None:
+    """Cover the rect with "/" lines held in `group` (an InstructionGroup that
+    sits inside a stencil clip), adding lines as the rect gets wider."""
+    lines = [c for c in group.children if isinstance(c, Line)]
+    needed = math.ceil((w + h) / spacing) if w > 0 and h > 0 else 0
+    for _ in range(needed - len(lines)):
+        line = Line(points=[0, 0, 0, 0], width=width)
+        group.add(line)
+        lines.append(line)
+    for i, line in enumerate(lines):
+        if i < needed:
+            x0 = x - h + i * spacing
+            line.points = [x0, y, x0 + h, y + h]
+        else:
+            line.points = [0, 0, 0, 0]
 
 
 # =============================================================================
@@ -123,7 +140,7 @@ class _BeveledToggleButton(ToggleButton):
             self._slash_clip1 = Rectangle(pos=(0, 0), size=(0, 0))
             StencilUse()
             self._slash_col = Color(0, 0, 0, 0.0)  # alpha 0 = hidden by default
-            self._slash_lines = [Line(points=[0, 0, 0, 0], width=dp(2.5)) for _ in range(_SLASH_COUNT)]
+            self._slashes = InstructionGroup()
             StencilUnUse()
             self._slash_clip2 = Rectangle(pos=(0, 0), size=(0, 0))
             StencilPop()
@@ -173,22 +190,7 @@ class _BeveledToggleButton(ToggleButton):
         # Stencil clip + diagonal slashes (hidden via alpha=0 when unlocked).
         self._slash_clip1.pos  = (x, y); self._slash_clip1.size = (w, h)
         self._slash_clip2.pos  = (x, y); self._slash_clip2.size = (w, h)
-        spacing  = dp(11)
-        i        = 0
-        x_start  = -h
-        # Sweep past the right edge by `h` so diagonals whose bottom-left
-        # falls in the rightmost strip still get drawn (stencil clips the
-        # off-rect portion).  Without this the lower-right corner is missed.
-        while x_start < w + h and i < len(self._slash_lines):
-            self._slash_lines[i].points = [
-                x + x_start,     y,
-                x + x_start + h, y + h,
-            ]
-            i += 1
-            x_start += spacing
-        while i < len(self._slash_lines):
-            self._slash_lines[i].points = [0, 0, 0, 0]
-            i += 1
+        _sync_slashes(self._slashes, x, y, w, h, dp(11), dp(2.5))
 
 
 class _ShinyOverlay:
@@ -425,9 +427,6 @@ def _e_stack_display_count(remaining: int, total: int, disp_max: int = 5) -> int
     d = 1 + round((r - 1) / (D - 2) * (disp_max - 2))
     return max(1, min(d, disp_max, r))
 
-
-# Max diagonal slash lines drawn per locked tile — sized for the widest possible span.
-_SLASH_COUNT = 60
 
 # Scenarios tab glance states (PopTracker-style).  Every check is one of:
 # found (grey), green (in logic), yellow (scenario playable, check out of
@@ -669,7 +668,7 @@ class _ScenarioTile(_PickBox):
             self._clip1 = Rectangle()
             _SU()
             self._slash_col = Color(0, 0, 0, 0)
-            self._slashes = [Line(points=[0, 0, 0, 0], width=dp(1.5)) for _ in range(_SLASH_COUNT)]
+            self._slashes = InstructionGroup()
             _SUU()
             self._clip2 = Rectangle()
             _SPop()
@@ -716,16 +715,7 @@ class _ScenarioTile(_PickBox):
         self._stripe.pos = (x, y)
         self._stripe.size = (dp(7), h)
         self._sel.rectangle = (x + 1, y + 1, w - 2, h - 2)
-        gap = dp(22)
-        i = 0
-        k = -h
-        while k < w and i < len(self._slashes):
-            self._slashes[i].points = [x + k, y, x + k + h, y + h]
-            i += 1
-            k += gap
-        while i < len(self._slashes):
-            self._slashes[i].points = [0, 0, 0, 0]
-            i += 1
+        _sync_slashes(self._slashes, x, y, w, h, dp(22), dp(1.5))
 
     def apply(self, rows=(), god_text="", selected=False) -> None:
         states = [st for _n, _k, st, _h in rows]
@@ -1101,11 +1091,11 @@ class AoMManager(GameManager):
             self._scen_tab_squares: dict = {}
 
             ov = BoxLayout(orientation="horizontal", spacing=dp(8))
-            ov_scroll = ScrollView(do_scroll_x=False)
+            ov_scroll = ScrollView(do_scroll_x=False, always_overscroll=False)
             ov_box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(10), padding=dp(8))
             ov_box.bind(minimum_height=ov_box.setter("height"))
             ov_scroll.add_widget(ov_box)
-            now_scroll = ScrollView(do_scroll_x=False, size_hint_x=None, width=dp(340))
+            now_scroll = ScrollView(do_scroll_x=False, always_overscroll=False, size_hint_x=None, width=dp(340))
             now_box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4), padding=dp(10))
             now_box.bind(minimum_height=now_box.setter("height"))
             now_scroll.add_widget(now_box)
@@ -1118,7 +1108,7 @@ class AoMManager(GameManager):
 
             self._scenarios_keys_box = None
             if keys_visible:
-                k_scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, do_scroll_y=True)
+                k_scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, always_overscroll=False, do_scroll_y=True)
                 k_box = BoxLayout(orientation="vertical", size_hint_y=None,
                                   spacing=dp(2), padding=(dp(8), dp(8), dp(8), dp(8)))
                 k_box.bind(minimum_height=k_box.setter("height"))
@@ -1147,7 +1137,7 @@ class AoMManager(GameManager):
                     fbtns[key] = b
                 frow.add_widget(Widget())
                 left.add_widget(frow)
-                scroll = ScrollView(do_scroll_x=False)
+                scroll = ScrollView(do_scroll_x=False, always_overscroll=False)
                 grid = GridLayout(cols=2, size_hint_y=None, spacing=dp(8), padding=dp(4))
                 grid.bind(minimum_height=grid.setter("height"))
                 left.bind(width=lambda w, v, g=grid: setattr(g, "cols", 2 if v >= dp(620) else 1))
@@ -1155,7 +1145,7 @@ class AoMManager(GameManager):
                 left.add_widget(scroll)
                 content.add_widget(left)
 
-                d_scroll = ScrollView(do_scroll_x=False, size_hint_x=None, width=dp(380))
+                d_scroll = ScrollView(do_scroll_x=False, always_overscroll=False, size_hint_x=None, width=dp(380))
                 content.bind(width=lambda w, v, d=d_scroll: setattr(d, "width", max(dp(260), min(dp(380), v * 0.38))))
                 with d_scroll.canvas.before:
                     Color(0.125, 0.125, 0.14, 1)
@@ -1238,10 +1228,12 @@ class AoMManager(GameManager):
             self._scen_tab_squares[campaign.name].set_state(summary, _best_hint(all_rows))
             idx, short, camp_id = self._campaign_subtabs[campaign.name]
             n_green = all_states.count("green")
-            sub = ("all found" if summary == "grey" else "locked" if summary == "red"
+            camp_locked = not bool(a["camp_open"].get(camp_id, False))
+            sub = ("all found" if summary == "grey" else "locked" if camp_locked
+                   else "no available checks" if summary == "red"
                    else f"{n_green} in logic" if n_green else "out of logic")
             self._scenarios_tabbar.set_button_text(idx, f"{short}\n[size={int(dp(12))}]{sub}[/size]")
-            self._scenarios_tabbar.set_tab_locked(idx, not bool(a["camp_open"].get(camp_id, False)))
+            self._scenarios_tabbar.set_tab_locked(idx, camp_locked)
             if 0 <= idx < len(self._scenarios_tabbar._buttons):
                 tab_btn = self._scenarios_tabbar._buttons[idx]
                 base_rgb = _CAMPAIGN_TILE_COLORS.get(campaign.name, (0.5, 0.5, 0.5))
@@ -1530,7 +1522,8 @@ class AoMManager(GameManager):
                 UnitStatBonus,
                 HeroStatBoost, HeroStatBoostFiller,
                 HeroSpecialEffect, HeroActionBoost,
-                ArkantosHousing,
+                ArkantosHousing, ChironSwimmingLessons,
+                FavorOnHumanKill, FavorOnMythKill,
                 GenericVillagerDiscount,
                 StartingEconomyTech, StartingMilitaryTech,
                 StartingDockTech, StartingBuildingsTech,
@@ -1677,7 +1670,7 @@ class AoMManager(GameManager):
                 self._civs_summary_box    = None
 
                 # --- Summary tab (default) ---
-                summary_scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, do_scroll_y=True)
+                summary_scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, always_overscroll=False, do_scroll_y=True)
                 summary_box    = BoxLayout(
                     orientation="vertical", size_hint_y=None,
                     spacing=dp(6), padding=(dp(8), dp(8), dp(8), dp(8)),
@@ -1691,7 +1684,7 @@ class AoMManager(GameManager):
                 # --- One tab per active civ ---
                 for civ in active_civs:
                     hdr_hex = self._CIV_HEADER_HEX.get(civ, "AAAAAA")
-                    scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, do_scroll_y=True)
+                    scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, always_overscroll=False, do_scroll_y=True)
                     section = BoxLayout(
                         orientation="vertical", size_hint_y=None,
                         spacing=dp(1), padding=(dp(8), dp(8), dp(8), dp(8)),
@@ -1802,7 +1795,8 @@ class AoMManager(GameManager):
                     # (group_name, types, header_hex_color)
                     _GEN_GROUPS = [
                         ("Starting Resources",  (StartingResources, StartingResourcesLarge),   "FFD24D"),
-                        ("Passive Income",       (PassiveIncome, PassiveIncomeLarge),           "55DD66"),
+                        ("Passive Income",       (PassiveIncome, PassiveIncomeLarge,
+                                                  FavorOnHumanKill, FavorOnMythKill),           "55DD66"),
                         ("Relic Trickles",       (RelicTrickle,),                                "55C8E6"),
                         ("Relic Effects",        (RelicEffect,),                                 "C088FF"),
                         ("Starting Army",        (StartingArmy, StartingArmyUseful),             "FF9933"),
@@ -1825,7 +1819,11 @@ class AoMManager(GameManager):
                             # summing the leading "+N" amount * count.  e.g.
                             # +0.1 and +0.5 Favor trickle rate -> +0.6 Favor trickle rate
                             _sums: dict = {}
+                            _plain: list = []
                             for it, n in grp:
+                                if isinstance(it.type, (FavorOnHumanKill, FavorOnMythKill)):
+                                    _plain.append((it, n))
+                                    continue
                                 _tok, _, _label = it.item_name.partition(" ")
                                 try:
                                     _val = float(_tok.lstrip("+"))
@@ -1841,11 +1839,12 @@ class AoMManager(GameManager):
                                     _mkrow(f"[color=EEEEEE]    \u2022 +{_num} {_label}[/color]")
                                 )
                         else:
-                            for it, n in grp:
-                                sfx = f" [color=AAAAAA]x{n}[/color]" if n > 1 else ""
-                                ib.add_widget(
-                                    _mkrow(f"[color=EEEEEE]    \u2022 {it.item_name}[/color]{sfx}")
-                                )
+                            _plain = grp
+                        for it, n in _plain:
+                            sfx = f" [color=AAAAAA]x{n}[/color]" if n > 1 else ""
+                            ib.add_widget(
+                                _mkrow(f"[color=EEEEEE]    \u2022 {it.item_name}[/color]{sfx}")
+                            )
 
                     # Wonders: each Progressive Wonder received unlocks the
                     # next tier of wonder perks.  List every currently-unlocked
@@ -1882,7 +1881,8 @@ class AoMManager(GameManager):
                     # alphabetical.  Different gold shade so heroes stand out
                     # from category sub-headers above.
                     _HERO_TYPES = (HeroStatBoost, HeroStatBoostFiller,
-                                   HeroSpecialEffect, HeroActionBoost, ArkantosHousing)
+                                   HeroSpecialEffect, HeroActionBoost, ArkantosHousing,
+                                   ChironSwimmingLessons)
                     hero_items_all = [
                         it for it in all_gen
                         if isinstance(it.type, _HERO_TYPES)
@@ -1892,6 +1892,8 @@ class AoMManager(GameManager):
                         def _hero_name(it):
                             if isinstance(it.type, ArkantosHousing):
                                 return "Kastor" if it.item_name.startswith("Kastor") else "Arkantos"
+                            if isinstance(it.type, ChironSwimmingLessons):
+                                return "Chiron"
                             h = getattr(it.type, "hero", "") or ""
                             return h[:-3] if h.endswith("SPC") else h
                         def _hero_sort_key(it):
@@ -2384,7 +2386,7 @@ class AoMManager(GameManager):
                     _short = campaign.campaign_name.replace("Fall of the Trident", "FotT")
 
                     # Per-campaign ScrollView + content box.
-                    scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, do_scroll_y=True)
+                    scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False, always_overscroll=False, do_scroll_y=True)
                     content = BoxLayout(
                         orientation="vertical", size_hint_y=None,
                         spacing=dp(2), padding=(dp(6), dp(6), dp(6), dp(6)),
@@ -2712,7 +2714,7 @@ class AoMManager(GameManager):
                     if not tier_slots.get(tier):
                         continue
                     hex_col = self._SHOP_TIER_HEX.get(tier, "AAAAAA")
-                    scroll  = ScrollView(size_hint=(1, 1), do_scroll_x=False, do_scroll_y=True,
+                    scroll  = ScrollView(size_hint=(1, 1), do_scroll_x=False, always_overscroll=False, do_scroll_y=True,
                                           scroll_y=1.0)
                     # Force scroll position to top after Kivy lays out the
                     # content.  Without this, tiers whose content overflows the
@@ -2762,7 +2764,7 @@ class AoMManager(GameManager):
                 self._gem_shop_e_deck_labels:  list = []   # per deck: [Label,...]
                 if shop_e_enabled:
                     hex_col = self._SHOP_TIER_HEX.get("E", "BF4D4D")
-                    e_scroll  = ScrollView(size_hint=(1, 1), do_scroll_x=False, do_scroll_y=True)
+                    e_scroll  = ScrollView(size_hint=(1, 1), do_scroll_x=False, always_overscroll=False, do_scroll_y=True)
                     e_content = BoxLayout(
                         orientation="vertical", size_hint_y=None,
                         spacing=dp(10), padding=(dp(8), dp(8), dp(8), dp(8)),
@@ -2886,19 +2888,21 @@ class AoMManager(GameManager):
 
             # ---- Compute per-tier unlock state -----------------------------
             # A is always open.  B/C/D open at threshold * tier-index wins
-            # (threshold 0 = all open), or as soon as every earlier shop is
-            # open and fewer than 2 of their buttons are left unbought, so the
-            # player always has at least 2 buttons to choose from.
+            # (threshold 0 = all open), or, once at least 1 item is bought, as
+            # soon as every earlier shop is open and at most 2 of their buttons
+            # are left unbought.
             tier_open: dict = {}
             tier_lock_msg: dict = {}
             unbought_before = 0
             earlier_open = True
+            bought_any = any(str(s).split("_", 1)[0] in "ABCD" for s in purchased_slots)
             for tier_idx, t in enumerate("ABCD"):
                 need = 0 if (t == "A" or threshold == 0) else threshold * tier_idx
                 wins_left = max(0, need - beaten_count)
-                tier_open[t] = wins_left == 0 or (earlier_open and unbought_before < 2)
+                tier_open[t] = wins_left == 0 or (
+                    earlier_open and bought_any and unbought_before <= 2)
                 if not tier_open[t]:
-                    buys_left = unbought_before - 1
+                    buys_left = max(unbought_before - 2, 0 if bought_any else 1)
                     tier_lock_msg[t] = (
                         f"Beat {wins_left} more mission{'' if wins_left == 1 else 's'}, "
                         f"or buy {buys_left} more item{'' if buys_left == 1 else 's'}, "
@@ -2922,13 +2926,13 @@ class AoMManager(GameManager):
                     _content.remove_widget(lock_msg)
 
             # ---- Compute Shop E unlock state (only when E is enabled) -----
-            # E unlocks once A-D is down to its last unbought button.
+            # E unlocks once A-D is down to its last 2 unbought buttons.
             ad_slot_count   = len([s for s in shop_slot_order
                                     if s.split("_", 1)[0] in "ABCD"])
             ad_purchased    = len([s for s in purchased_slots
                                     if s.split("_", 1)[0] in "ABCD"])
             e_remaining_ad  = max(0, ad_slot_count - ad_purchased)
-            e_buys_left     = max(0, e_remaining_ad - 1)
+            e_buys_left     = max(0, e_remaining_ad - 2)
             e_unlocked      = shop_e_enabled and e_buys_left == 0
 
             def _tier_unlocked_e_aware(t: str) -> bool:

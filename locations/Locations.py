@@ -2336,8 +2336,9 @@ CHECK_BONUS_ID_TO_PARENT: dict[int, int] = {
 # Topology:
 #   * 4 shop tiers (A=Marsh, B=Desert, C=Grass, D=Hades).
 #   * Each tier has N item-obelisks and M hint-obelisks (see SHOP_TIER_CONFIGS).
-#   * All 60 item slots (15 per tier) are AP locations that can hold any
-#     item.  They are addressable as TIER_ITEM_IDS[tier][index].
+#   * Item slots (15 per tier, plus extras on B-D) are AP locations.  They are
+#     addressable as TIER_ITEM_IDS[tier][index]; a seed uses the first N of
+#     each tier (aomWorld.shop_layout).
 #   * 4 hint slots (one per tier) are PROGRESSIVE_INFO locations — locked
 #     by Rules.py to ProgressiveShopInfo items.
 #
@@ -2350,13 +2351,17 @@ CHECK_BONUS_ID_TO_PARENT: dict[int, int] = {
 #   * Append a row to SHOP_TIER_CONFIGS.  The tier's obelisks count is
 #     consumed by the obelisk-distribution logic in
 #     `aomWorld._generate_shop_assignments`.
-#   * Reserve more ID space if needed — `SHOP_BASE_ID + 0..59` is items,
-#     `+60..63` is progressive info.  Keep new IDs above 3920100 to avoid
-#     collision risk with future scenario IDs.
+#   * Reserve more ID space if needed — `SHOP_BASE_ID + 1..60` is items,
+#     `+61..64` is progressive info, `+65..88` is extra items for B-D, and
+#     +100 up is KEY_DELIVERY.
 # -----------------------------------------------------------------------
 
 SHOP_BASE_ID = 3920000  # First shop location id; well above any per-scenario id
-ITEMS_PER_SHOP = 15     # Number of item-bearing locations per tier
+ITEMS_PER_SHOP = 15     # Baseline number of item-bearing locations per tier
+# A shop with at least as many item buttons as an earlier shop holds this many
+# more items (random, inclusive) than the fullest such earlier shop, so later
+# shops are the better deal.
+SHOP_STEP_ITEMS = (2, 4)
 
 # Tier configs: (internal_name, display_name, item_obelisks, hint_obelisks).
 # `item_obelisks` controls how many physical obelisks the editor places at the
@@ -2377,17 +2382,23 @@ PROGRESSIVE_INFO_TIERS: tuple = ("A", "B", "C", "D")
 # Shop sizing.  SHOP_TIER_CONFIGS / ITEMS_PER_SHOP are the full-size layout,
 # used as-is from SHOP_FULL_SCALE_GEMS gems up (the 3 FotT campaigns).  Fewer
 # gems shrink item buttons and mission hints by gems / that; every open shop
-# keeps ITEMS_PER_SHOP items.  Seeds at
+# keeps at least ITEMS_PER_SHOP items.  Seeds at
 # or under SMALL_SEED_MAX_GEMS get no Shop E, free Progressive Shop Info, and
 # exactly one A-D button per gem (padded with item buttons, up to
-# SHOP_EXTRA_ITEM_SLOTS more per tier).  Shops B/C/D open SHOP_WINS_PER_TIER
-# wins apart at SHOP_FULL_SCALE_WINS non-Final wins and closer below that.
-# Keep SHOP_WINS_PER_TIER <= 6: a new shop must open at most 6 wins after the
-# previous one.
+# SHOP_EXTRA_ITEM_SLOTS more per tier), at least 2 of them item buttons in
+# every open shop, except that the last open shop is a single button at or
+# under SINGLE_BUTTON_LAST_SHOP_MAX_GEMS.  Shop D needs SHOP_D_MIN_GEMS gems.
+# Shops B/C/D open SHOP_WINS_PER_TIER wins apart at SHOP_FULL_SCALE_WINS
+# non-Final wins and closer below that, but at least SHOP_MIN_WINS_NO_FILLER
+# apart without gems_as_filler.  Keep SHOP_WINS_PER_TIER <= 6: a new shop must
+# open at most 6 wins after the previous one.
 SHOP_FULL_SCALE_GEMS  = 30
 SHOP_FULL_SCALE_WINS  = 30
 SHOP_WINS_PER_TIER    = 4
 SMALL_SEED_MAX_GEMS   = 21
+SINGLE_BUTTON_LAST_SHOP_MAX_GEMS = 10
+SHOP_D_MIN_GEMS       = 10
+SHOP_MIN_WINS_NO_FILLER = 2
 SHOP_EXTRA_ITEM_SLOTS = {"A": 2, "B": 2, "C": 1, "D": 1}
 
 # Slot order — matches APShopSlotFromIndex in archipelago.xs (1-indexed).
@@ -2418,15 +2429,22 @@ PROGRESSIVE_INFO_IDS: dict[str, int] = {
     tier: _PROGRESSIVE_INFO_IDS_ALL[tier] for tier in PROGRESSIVE_INFO_TIERS
 }
 
-# Item location IDs per tier: each tier gets ITEMS_PER_SHOP (15) locations.
-# Layout: A=3920001-3920015, B=3920016-3920030, C=3920031-3920045, D=3920046-3920060.
+# Item location IDs per tier: each tier gets ITEMS_PER_SHOP (15) locations,
+# then B/C/D get room for 1/2/3 full SHOP_STEP_ITEMS steps on top.
+# Layout: A=3920001-3920015, B=3920016-3920030, C=3920031-3920045, D=3920046-3920060,
+# extras B=3920065-3920068, C=3920069-3920076, D=3920077-3920088.
 TIER_ITEM_IDS: dict[str, list[int]] = {}
 _ptr = SHOP_BASE_ID
 for _tier, *_ in SHOP_TIER_CONFIGS:
     TIER_ITEM_IDS[_tier] = list(range(_ptr + 1, _ptr + ITEMS_PER_SHOP + 1))
     _ptr += ITEMS_PER_SHOP
+_ptr = max(_PROGRESSIVE_INFO_IDS_ALL.values())
+for _i, (_tier, *_) in enumerate(SHOP_TIER_CONFIGS):
+    _n_extra = _i * SHOP_STEP_ITEMS[1]
+    TIER_ITEM_IDS[_tier] += range(_ptr + 1, _ptr + _n_extra + 1)
+    _ptr += _n_extra
 
-# All shop item location IDs (flat list, 60 total).  Region wiring iterates this.
+# All shop item location IDs (flat list, 84 total).
 ALL_SHOP_ITEM_IDS: list[int] = [loc_id for ids in TIER_ITEM_IDS.values() for loc_id in ids]
 
 # All progressive info location IDs (4 total).  Rules.py iterates these to
