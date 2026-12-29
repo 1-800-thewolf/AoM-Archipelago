@@ -212,7 +212,6 @@ class aomWebWorld(WebWorld):
         link="guide/en",
         authors=["1-800-thewolf"]
     )
-    tutorials = [setup_en]
     game_info_languages=["en"]
     icon = "worlds/aom/aom_icon.png"
     option_groups = [
@@ -272,7 +271,7 @@ class aomWebWorld(WebWorld):
             TrapLink,
         ]),
     ] if OptionGroup is not None else []
-    tutorials = []
+    tutorials = [setup_en]
 
 
 _DISABLED_TRAPS: set = {
