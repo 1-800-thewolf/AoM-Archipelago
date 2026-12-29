@@ -142,7 +142,7 @@ import time
 from collections import Counter
 from typing import Any, Mapping
 
-from BaseClasses import Item, ItemClassification, Location
+from BaseClasses import Item, ItemClassification, Location, Tutorial
 from Options import OptionError
 try:
     from Options import OptionGroup
@@ -204,6 +204,15 @@ AOMR = "Age Of Mythology Retold"
 
 class aomWebWorld(WebWorld):
     """Web settings and YAML template configuration for Age of Mythology Retold."""
+    setup_en = Tutorial(
+        tutorial_name="Start Guide",
+        description="How to setup Age of Mythology Retold for Archipelago",
+        language="English",
+        file_name="guide_en.md",
+        link="guide/en",
+        authors=["1-800-thewolf"]
+    )
+    game_info_languages=["en"]
     icon = "worlds/aom/aom_icon.png"
     option_groups = [
         OptionGroup("Shop", [
@@ -262,7 +271,7 @@ class aomWebWorld(WebWorld):
             TrapLink,
         ]),
     ] if OptionGroup is not None else []
-    tutorials = []
+    tutorials = [setup_en]
 
 
 _DISABLED_TRAPS: set = {
